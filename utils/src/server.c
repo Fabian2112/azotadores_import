@@ -605,3 +605,70 @@ int recibir_paquete_completo(t_log* logger, int socket, void** buffer) {
     
     return cod_op;
 }
+
+
+int start_server(void* storage, t_log* logger) {
+    log_info(logger, "Iniciando servidor en puerto %d", PORT);
+
+    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (server_fd == -1) {
+        log_error(logger, "Error al crear socket de servidor. Errno: %d (%s)", errno, strerror(errno));
+        return -1;
+    }
+    log_info(logger, "Socket de servidor creado correctamente (fd=%d)", server_fd);
+
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = INADDR_ANY;
+    address.sin_port = htons(PORT);
+
+    if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
+        log_error(logger, "Error al hacer bind en puerto %d. Errno: %d (%s)", PORT, errno, strerror(errno));
+        close(server_fd);
+        return -1;
+    }
+    log_info(logger, "Bind exitoso en puerto %d", PORT);
+
+    if (listen(server_fd, MAX_CLIENTS) < 0) {
+        log_error(logger, "Error al poner socket en modo escucha. Errno: %d (%s)", errno, strerror(errno));
+        close(server_fd);
+        return -1;
+    }
+    log_info(logger, "Servidor escuchando conexiones entrantes (máx. %d en cola).", MAX_CLIENTS);
+
+    while (1) {
+        int client_socket = accept(server_fd, NULL, NULL);
+        if (client_socket < 0) {
+            log_error(logger, "Error al aceptar cliente. Errno: %d (%s)", errno, strerror(errno));
+            continue;
+        }
+
+        log_info(logger, "Nueva conexión aceptada (fd=%d)", client_socket);
+
+        client_context_t* context = malloc(sizeof(client_context_t));
+        if (!context) {
+            log_error(logger, "Error al reservar memoria para el contexto de cliente.");
+            close(client_socket);
+            continue;
+        }
+
+        context->storage = storage;
+        context->server_socket = client_socket;
+
+        pthread_t thread_id;
+        if (pthread_create(&thread_id, NULL, handle_client, context) != 0) {
+            log_error(logger, "Error al crear hilo para cliente (fd=%d). Errno: %d (%s)",
+                      client_socket, errno, strerror(errno));
+            free(context);
+            close(client_socket);
+        } else {
+            log_info(logger, "Hilo creado para cliente (fd=%d, tid=%lu)", client_socket, thread_id);
+            pthread_detach(thread_id); // importante: evitar fugas de hilos
+        }
+    }
+
+    // Nunca llega acá, pero es buena práctica cerrar el socket
+    close(server_fd);
+    return 0;
+}
