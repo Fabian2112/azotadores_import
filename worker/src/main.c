@@ -1,5 +1,4 @@
-// main.c
-#include "worker.c"   
+#include "worker.h"   
 #include <stdio.h>
 
 int main(int argc, char* argv[]) {

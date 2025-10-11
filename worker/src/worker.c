@@ -1,12 +1,12 @@
-// worker.c
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <commons/log.h>
 #include <commons/config.h>
-#include <protocolo.h>        // tu protocolo compartido
-#include <utils/hello.h>      
+#include <utils/hello.h>     
+#include <utils/protocolo.h>
+
 
 
 // Variables GLOBALES
