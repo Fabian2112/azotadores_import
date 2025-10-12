@@ -11,18 +11,48 @@ int main(int argc, char* argv[]) {
 
 static storage_t* global_storage = NULL;
 
+
+storage_t* inicializar_storage(const char* config_path) {
+    storage_t* storage = malloc(sizeof(storage_t));
+    if (!storage) return NULL;
+
+    storage->storage_config = config_create(config_path);
+    if (!storage->storage_config) {
+        free(storage);
+        return NULL;
+    }
+
+    // Obtener configuración
+    strncpy(storage->root_path, config_get_string_value(storage->storage_config, "ROOT_PATH"), MAX_PATH_LENGTH);
+    bool fresh_start = config_get_bool_value(storage->storage_config, "FRESH_START");
+
+    // Inicializar mutex
+    pthread_mutex_init(&storage->mutex, NULL);
+
+    if (fresh_start) {
+        if (initialize_fresh_storage(storage) != 0) {
+            storage_destroy(storage);
+            return NULL;
+        }
+    } else {
+        if (load_existing_storage(storage) != 0) {
+            storage_destroy(storage);
+            return NULL;
+        }
+    }
+
+    return storage;
+}
+
+
 int main(int argc, char* argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <config_path>\n", argv[0]);
         return 1;
     }
 
-    // Configurar manejo de señales
-    signal(SIGINT, handle_signal);
-    signal(SIGTERM, handle_signal);
-
     // Inicializar storage
-    global_storage = storage_init(argv[1]);
+    global_storage = inicializar_storage(argv[1]);
     if (!global_storage) {
         fprintf(stderr, "Fallo para inicializar storage\n");
         return 1;

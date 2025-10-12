@@ -1,94 +1,71 @@
-include settings.mk
+# ==============================
+#  Makefile del módulo MASTER
+# ==============================
 
-################################################################################
+PROJECT = master
+BUILD_DIR = obj
+SRC_DIR = src
+BIN_DIR = bin
 
-outname = bin/$(1)
+# ------------------------------
+# Paths a otros módulos
+# ------------------------------
+UTILS_DIR = ../utils
 
-define compile_out
-	$(CC) $(CFLAGS) -o "$@" $^ $(IDIRS:%=-I%) $(LIBDIRS:%=-L%) $(RUNDIRS:%=-Wl,-rpath,%) $(LIBS:%=-l%)
-endef
+# ------------------------------
+# Compilador y flags
+# ------------------------------
+CC = gcc
+CFLAGS = -g -Wall -Wextra -DDEBUG \
+         -I$(SRC_DIR) \
+         -I$(UTILS_DIR)/include \
+         -I./include \
+         -I/usr/local/include
 
-define compile_objs
-	$(CC) $(CFLAGS) -c -o "$@" $< $(IDIRS:%=-I%)
-endef
+LDFLAGS = -L$(UTILS_DIR)/lib -L/usr/local/lib
+LIBS = -lutils -lpthread
 
-################################################################################
+# ------------------------------
+# Archivos fuente y objetos
+# ------------------------------
+SRCS = $(wildcard $(SRC_DIR)/*.c)
+OBJS = $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
 
-# Project name
-NAME=$(shell pwd | xargs -I{} basename "{}")
+# ------------------------------
+# Target principal
+# ------------------------------
+all: $(BIN_DIR)/$(PROJECT)
 
-# Set compiler and archiver options
-CC=gcc
-AR=ar
-ARFLAGS=rcs
-MAKE=make --no-print-directory
+# ------------------------------
+# Enlace final
+# ------------------------------
+$(BIN_DIR)/$(PROJECT): $(OBJS)
+	@mkdir -p $(BIN_DIR)
+	@echo "🔧 Enlazando $(PROJECT)..."
+	$(CC) $(OBJS) -o $@ $(LDFLAGS) $(LIBS)
 
-# Set prerrequisites
-SRCS_C += $(shell find src -iname "*.c")
-SRCS_H += $(shell find src -iname "*.h")
-DEPS = $(foreach SHL,$(SHARED_LIBPATHS),$(SHL:%=%/lib/lib$(notdir $(SHL)).so)) \
-	$(foreach STL,$(STATIC_LIBPATHS),$(STL:%=%/lib/lib$(notdir $(STL)).a))
+# ------------------------------
+# Compilación de objetos
+# ------------------------------
+$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
+	@mkdir -p $(BUILD_DIR)
+	@echo "🧩 Compilando $<..."
+	$(CC) $(CFLAGS) -c $< -o $@
 
-# Set header paths to (-I)nclude
-IDIRS += $(addsuffix /src,$(SHARED_LIBPATHS) $(STATIC_LIBPATHS) .) /usr/local/include
-
-# Set library paths to (-L)ook
-LIBDIRS = $(addsuffix /lib,$(SHARED_LIBPATHS) $(STATIC_LIBPATHS)) /usr/local/lib
-
-# Set shared library paths to be found in runtime (-rpath)
-RUNDIRS = $(SHARED_LIBPATHS:%=$(shell pwd)/%/lib)
-
-# Set intermediate objects
-OBJS = $(patsubst src/%.c,obj/%.o,$(SRCS_C))
-
-# Set output
-OUT = $(call outname,$(NAME))
-
-# Set test folder
-TESTS_DIR=tests
-
-# Set test prerrequisites
-TESTS_C += $(shell find $(TESTS_DIR)/ -iname "*.c" 2> /dev/null)
-TESTS_H += $(shell find $(TESTS_DIR)/ -iname "*.h" 2> /dev/null)
-
-# Set test intermediate objects
-TEST_OBJS = $(filter-out $(TEST_EXCLUDE), $(TESTS_C)) $(patsubst src/%.c,obj/%.o,$(filter-out $(TEST_EXCLUDE), $(SRCS_C)))
-
-# Set test binary targets
-TEST = bin/$(NAME)_tests
-
-.PHONY: all
-all: debug
-
-.PHONY: debug
-debug: CFLAGS = $(CDEBUG)
-debug: $(OUT)
-
-.PHONY: release
-release: CFLAGS = $(CRELEASE)
-release: $(OUT)
-
-.PHONY: test
-test: CFLAGS = $(CDEBUG)
-test: $(TEST)
-
-.PHONY: clean
+# ------------------------------
+# Limpieza
+# ------------------------------
 clean:
-	-rm -rfv $(dir $(TEST) $(OBJS) $(OUT))
-	-for dir in $(SHARED_LIBPATHS) $(STATIC_LIBPATHS); do $(MAKE) -C $$dir clean; done
+	@echo "🧹 Limpiando archivos generados..."
+	rm -rf $(BUILD_DIR) $(BIN_DIR)
 
-$(OUT): $(OBJS) | $(dir $(OUT))
-	$(call compile_out)
+# ------------------------------
+# Dependencia: compilar utils primero
+# ------------------------------
+.PHONY: all clean utils
 
-$(TEST): $(TEST_OBJS) $(DEPS) | $(dir $(TEST))
-	$(CC) $(CFLAGS) -o "$@" $^ $(IDIRS:%=-I%) $(LIBDIRS:%=-L%) $(RUNDIRS:%=-Wl,-rpath,%) $(LIBS:%=-l%) -lcspecs
+utils:
+	@$(MAKE) -C $(UTILS_DIR)
 
-obj/%.o: src/%.c $(SRCS_H) $(DEPS) | $(dir $(OBJS))
-	$(call compile_objs)
-
-.SECONDEXPANSION:
-$(DEPS): $$(shell find $$(patsubst %lib/,%src/,$$(dir $$@)) -iname "*.c" -or -iname "*.h")
-	$(MAKE) -C $(patsubst %lib/,%,$(dir $@)) 3>&1 1>&2 2>&3 | sed -E 's,(src/)[^ ]+\.(c|h)\:,$(patsubst %lib/,%,$(dir $@))&,' 3>&2 2>&1 1>&3
-
-$(sort $(dir $(OUT) $(OBJS))):
-	mkdir -pv $@
+# Compilar todo el proyecto (utils + master)
+rebuild: clean utils all

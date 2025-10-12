@@ -1,4 +1,6 @@
 #include "master.h"
+#include <cliente.h>
+#include <server.h>
 
 // Variables globales
 t_log* logger = NULL;
@@ -350,7 +352,7 @@ void* proceso_aging(void* args) {
                 
                 // Si se alcanzó el umbral, reducir prioridad
                 if (query->ciclos_en_ready >= 1) {
-                    int prioridad_anterior = query->prioridad;
+                    //int prioridad_anterior = query->prioridad;
                     int nueva_prioridad = query->prioridad - 1;
                     
                     if (nueva_prioridad < 0) {
@@ -688,7 +690,7 @@ void procesar_mensajes_worker(t_worker* worker) {
     }
 }
 
-void procesar_lectura_worker(t_worker* worker) {
+void procesar_lectura_worker(t_log logger,t_worker* worker) {
     t_paquete* paquete = recibir_paquete(worker->socket_worker);
     
     if (paquete == NULL) {

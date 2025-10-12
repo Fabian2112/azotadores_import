@@ -1,94 +1,67 @@
-include settings.mk
+# Makefile para Query Control
 
-################################################################################
+CC = gcc
+CFLAGS = -g -Wall -Wextra -I./include -I../utils/include
+LDFLAGS = -lcommons -lpthread -lreadline -lcrypto
 
-outname = bin/$(1)
+# Directorios
+SRC_DIR = src
+OBJ_DIR = obj
+BIN_DIR = bin
+INCLUDE_DIR = include
+UTILS_DIR = ../utils/src
 
-define compile_out
-	$(CC) $(CFLAGS) -o "$@" $^ $(IDIRS:%=-I%) $(LIBDIRS:%=-L%) $(RUNDIRS:%=-Wl,-rpath,%) $(LIBS:%=-l%)
-endef
+# Archivos
+TARGET = $(BIN_DIR)/query
+SOURCES = $(SRC_DIR)/query.c $(UTILS_DIR)/cliente.c
+OBJECTS = $(OBJ_DIR)/query.o $(OBJ_DIR)/cliente.o
 
-define compile_objs
-	$(CC) $(CFLAGS) -c -o "$@" $< $(IDIRS:%=-I%)
-endef
+# Regla principal
+all: directories $(TARGET)
 
-################################################################################
+# Crear directorios necesarios
+directories:
+	@mkdir -p $(OBJ_DIR)
+	@mkdir -p $(BIN_DIR)
 
-# Project name
-NAME=$(shell pwd | xargs -I{} basename "{}")
+# Compilar el ejecutable
+$(TARGET): $(OBJECTS)
+	$(CC) $(OBJECTS) -o $(TARGET) $(LDFLAGS)
+	@echo "Query Control compilado exitosamente en $(TARGET)"
 
-# Set compiler and archiver options
-CC=gcc
-AR=ar
-ARFLAGS=rcs
-MAKE=make --no-print-directory
+# Compilar query.c
+$(OBJ_DIR)/query.o: $(SRC_DIR)/query.c $(INCLUDE_DIR)/query.h
+	$(CC) $(CFLAGS) -c $(SRC_DIR)/query.c -o $(OBJ_DIR)/query.o
 
-# Set prerrequisites
-SRCS_C += $(shell find src -iname "*.c")
-SRCS_H += $(shell find src -iname "*.h")
-DEPS = $(foreach SHL,$(SHARED_LIBPATHS),$(SHL:%=%/lib/lib$(notdir $(SHL)).so)) \
-	$(foreach STL,$(STATIC_LIBPATHS),$(STL:%=%/lib/lib$(notdir $(STL)).a))
+# Compilar cliente.c
+$(OBJ_DIR)/cliente.o: $(UTILS_DIR)/cliente.c $(UTILS_DIR)/../include/cliente.h
+	$(CC) $(CFLAGS) -c $(UTILS_DIR)/cliente.c -o $(OBJ_DIR)/cliente.o
 
-# Set header paths to (-I)nclude
-IDIRS += $(addsuffix /src,$(SHARED_LIBPATHS) $(STATIC_LIBPATHS) .) /usr/local/include
-
-# Set library paths to (-L)ook
-LIBDIRS = $(addsuffix /lib,$(SHARED_LIBPATHS) $(STATIC_LIBPATHS)) /usr/local/lib
-
-# Set shared library paths to be found in runtime (-rpath)
-RUNDIRS = $(SHARED_LIBPATHS:%=$(shell pwd)/%/lib)
-
-# Set intermediate objects
-OBJS = $(patsubst src/%.c,obj/%.o,$(SRCS_C))
-
-# Set output
-OUT = $(call outname,$(NAME))
-
-# Set test folder
-TESTS_DIR=tests
-
-# Set test prerrequisites
-TESTS_C += $(shell find $(TESTS_DIR)/ -iname "*.c" 2> /dev/null)
-TESTS_H += $(shell find $(TESTS_DIR)/ -iname "*.h" 2> /dev/null)
-
-# Set test intermediate objects
-TEST_OBJS = $(filter-out $(TEST_EXCLUDE), $(TESTS_C)) $(patsubst src/%.c,obj/%.o,$(filter-out $(TEST_EXCLUDE), $(SRCS_C)))
-
-# Set test binary targets
-TEST = bin/$(NAME)_tests
-
-.PHONY: all
-all: debug
-
-.PHONY: debug
-debug: CFLAGS = $(CDEBUG)
-debug: $(OUT)
-
-.PHONY: release
-release: CFLAGS = $(CRELEASE)
-release: $(OUT)
-
-.PHONY: test
-test: CFLAGS = $(CDEBUG)
-test: $(TEST)
-
-.PHONY: clean
+# Limpiar archivos generados
 clean:
-	-rm -rfv $(dir $(TEST) $(OBJS) $(OUT))
-	-for dir in $(SHARED_LIBPATHS) $(STATIC_LIBPATHS); do $(MAKE) -C $$dir clean; done
+	rm -rf $(OBJ_DIR) $(BIN_DIR)
+	rm -f query.log
+	@echo "Limpieza completada"
 
-$(OUT): $(OBJS) | $(dir $(OUT))
-	$(call compile_out)
+# Ejecutar con parámetros por defecto
+run: all
+	@echo "Ejecutando Query Control con parámetros por defecto..."
+	./$(TARGET) config.cfg ../utils/pruebas/query_ejemplo 5
 
-$(TEST): $(TEST_OBJS) $(DEPS) | $(dir $(TEST))
-	$(CC) $(CFLAGS) -o "$@" $^ $(IDIRS:%=-I%) $(LIBDIRS:%=-L%) $(RUNDIRS:%=-Wl,-rpath,%) $(LIBS:%=-l%) -lcspecs
+# Ayuda
+help:
+	@echo "Makefile para Query Control"
+	@echo ""
+	@echo "Uso:"
+	@echo "  make          - Compila el proyecto"
+	@echo "  make clean    - Elimina archivos compilados"
+	@echo "  make run      - Compila y ejecuta con parámetros por defecto"
+	@echo "  make help     - Muestra esta ayuda"
+	@echo ""
+	@echo "Ejecución manual:"
+	@echo "  ./bin/query [archivo_config] [archivo_query] [prioridad]"
+	@echo ""
+	@echo "Ejemplo:"
+	@echo "  ./bin/query config.config ../utils/pruebas/query_ejemplo 5"
 
-obj/%.o: src/%.c $(SRCS_H) $(DEPS) | $(dir $(OBJS))
-	$(call compile_objs)
-
-.SECONDEXPANSION:
-$(DEPS): $$(shell find $$(patsubst %lib/,%src/,$$(dir $$@)) -iname "*.c" -or -iname "*.h")
-	$(MAKE) -C $(patsubst %lib/,%,$(dir $@)) 3>&1 1>&2 2>&3 | sed -E 's,(src/)[^ ]+\.(c|h)\:,$(patsubst %lib/,%,$(dir $@))&,' 3>&2 2>&1 1>&3
-
-$(sort $(dir $(OUT) $(OBJS))):
-	mkdir -pv $@
+.PHONY: all clean run help directories

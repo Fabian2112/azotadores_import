@@ -23,6 +23,7 @@ typedef struct {
     int pc;
     int64_t tiempo_ingreso_ready;
     bool cancelada;
+    int ciclos_en_ready;
 } t_query;
 
 typedef struct {
