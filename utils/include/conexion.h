@@ -1,16 +1,20 @@
 #ifndef CONEXION_H_
 #define CONEXION_H_
 
+#include <commons/config.h>
+
 #include <stdio.h>          // printf, fprintf, perror
 #include <stdlib.h>         // malloc, free
 #include <fcntl.h>        // fcntl, O_NONBLOCK
+#include <stdint.h>
 
 #include <commons/log.h>  // Necesario para t_log*
 #include <commons/collections/dictionary.h>
 #include <commons/collections/list.h>
-#include <commons/config.h>
+
 #include <commons/string.h>
 #include <commons/temporal.h>
+#include "commons/crypto.h"
 #include <commons/collections/queue.h>
 #include <semaphore.h>
 
@@ -20,6 +24,7 @@
 #include <sys/mman.h>
 #include <sys/types.h>	 	// ssize_t
 #include <sys/socket.h>     // socket, bind, listen, connect, setsockopt
+#include <sys/stat.h>
 #include <netdb.h>          // struct addrinfo, getaddrinfo
 #include <string.h>         // memset, strerror
 #include <assert.h>
@@ -32,6 +37,10 @@
 // Constantes que podrían usar otros módulos
 #define OK 0
 #define ERROR -1
+#define MAX_PATH_LENGTH 1024
+
+#define PORT 4444
+#define MAX_CLIENTS 10
 
 // Variables compartidas
 extern char* instruccion_global;
@@ -41,13 +50,13 @@ extern bool syscall_en_proceso;
 extern t_log* logger;
 extern t_dictionary* procesos_activos;  // Diccionario de procesos activos (key: PID, value: t_proceso*)
 extern t_dictionary* procesos_suspendidos; // Diccionario de procesos suspendidos
-extern void* espacio_usuario;           // Espacio contiguo de memoria
+extern void* espacio_usuario;           // Espacio contiguo de storage
 extern t_list* tablas_paginas;          // Lista de tablas de páginas
-extern t_list* operaciones_io_activas;
+extern t_list* operaciones_query_activas;
 extern FILE* swap_file;                 // Archivo de swap
 extern bool* marcos_libres;             // Array para control de marcos libres
 extern int total_marcos;                // Total de marcos disponibles
-extern char* memoria_fisica;
+extern char* storage_fisica;
 
 // Mecanismos de sincronización
 extern pthread_mutex_t mutex_instruccion;
@@ -55,10 +64,10 @@ extern pthread_cond_t cond_instruccion;
 extern pthread_mutex_t mutex_archivo;
 extern pthread_mutex_t mutex_path;
 extern pthread_cond_t cond_archivo;
-extern pthread_mutex_t mutex_envio_cpu;
-extern pthread_mutex_t mutex_comunicacion_memoria;
+extern pthread_mutex_t mutex_envio_worker;
+extern pthread_mutex_t mutex_comunicacion_storage;
 extern pthread_mutex_t mutex_syscall;
-extern pthread_mutex_t mutex_syscall_kernel;
+extern pthread_mutex_t mutex_syscall_master;
 extern pthread_mutex_t mutex_instruccion_pendiente;
 extern pthread_mutex_t mutex_archivo_rewind;
 extern pthread_mutex_t mutex_archivo_instrucciones;
@@ -66,36 +75,49 @@ extern pthread_mutex_t mutex_archivo_cierre;
 extern pthread_mutex_t mutex_swap;      // Mutex para operaciones de swap
 extern pthread_mutex_t mutex_marcos;    // Mutex para control de marcos libres
 extern pthread_mutex_t mutex_procesos; // Mutex para acceso a procesos activos y suspendidos
-extern pthread_mutex_t mutex_io_activas; 
+extern pthread_mutex_t mutex_query_activas; 
 
 // Semáforos para sincronización entre módulos
-extern sem_t sem_kernel_memoria_hs;       // Kernel espera handshake de memoria
-extern sem_t sem_kernel_cpu_hs;           // Kernel espera handshake de CPU
-extern sem_t sem_memoria_kernel_ready;    // Memoria lista para recibir archivo
-extern sem_t sem_memoria_cpu_hs;          // Memoria espera handshake de CPU
-extern sem_t sem_cpu_memoria_hs;          // CPU espera handshake de memoria
-extern sem_t sem_cpu_kernel_hs;           // CPU espera handshake de kernel
+extern sem_t sem_master_storage_hs;       // Master espera handshake de storage
+extern sem_t sem_master_worker_hs;           // Master espera handshake de Worker
+extern sem_t sem_storage_master_ready;    // Storage lista para recibir archivo
+extern sem_t sem_storage_worker_hs;          // Storage espera handshake de Worker
+extern sem_t sem_worker_storage_hs;          // Worker espera handshake de storage
+extern sem_t sem_worker_master_hs;           // Worker espera handshake de master
 extern sem_t sem_archivo_listo;           // Archivo listo para ser procesado
 extern sem_t sem_instruccion_lista;       // Instrucción lista para ser enviada
-extern sem_t sem_servidor_cpu_listo;     // Servidor CPU listo para recibir conexiones
+extern sem_t sem_servidor_worker_listo;     // Servidor Worker listo para recibir conexiones
 extern sem_t sem_instruccion_disponible; // Instrucción disponible para ser procesada
-extern sem_t sem_instruccion_cpu_kernel;
+extern sem_t sem_instruccion_worker_master;
 extern sem_t sem_modulos_conectados;      // Módulos conectados y listos para operar
 extern sem_t sem_instruccion_procesada; // Sincronización para indicar que una instrucción ha sido procesada
 extern sem_t sem_syscall_procesada; // Sincronización para indicar que una syscall ha sido procesada
-extern sem_t sem_io_completada; // Sincronización para indicar que una operación de I/O ha sido completada
+extern sem_t sem_query_completada; // Sincronización para indicar que una operación de I/O ha sido completada
 
-// Códigos de operación para identificación de módulos
-typedef enum {
-    KERNEL,
-    CPU,
-    MEMORIA
-} modulo_id;
+
+typedef struct {
+    uint8_t* data;
+    size_t size;        // Tamaño en bytes del bitmap
+    size_t bits_count;  // Cantidad total de bits/bloques
+    int fd;             // File descriptor del archivo
+} bitmap_t;
+
+typedef struct {
+    bitmap_t* bitmap;
+    t_config* superblock;
+    t_config* blocks_hash_index;
+    t_config* storage_config;
+    char root_path[MAX_PATH_LENGTH];
+    size_t block_size;
+    size_t total_blocks;
+    pthread_mutex_t mutex;
+} storage_t;
+
 
 typedef struct {
     char* nombre_archivo;
     int tamanio_archivo;
-} t_datos_kernel;
+} t_datos_master;
 
 typedef struct {
     char instruccion[256];
@@ -121,33 +143,33 @@ typedef struct {
 typedef struct {
     char* dispositivo;
     int tiempo_ms;
-    pthread_t hilo_io;
+    pthread_t hilo_query;
     bool completada;
-} t_operacion_io;
+} t_operacion_query;
 
 // Códigos de operación para mensajes
 typedef enum
 {
     MENSAJE,
     PAQUETE,
-    MASTER,
-    CREAR_PROCESO,
-    ARCHIVO_LISTO,
-    SOLICITUD_INSTRUCCION,
-    ESPERANDO_ARCHIVO,
-    FIN_ARCHIVO,
-    DESALOJAR_QUERY,
-    NOOP,
-    EJECUTAR_QUERY,
     MENSAJE_LECTURA,
     QUERY_FINALIZADA,
+    DESALOJAR_QUERY,
+    SOLICITUD_INSTRUCCION,
+    ESPERANDO_ARCHIVO,
+    EJECUTAR_QUERY,
+    INSTRUCCION_PROCESADA,
+    MASTER,
+    WORKER,
+    STORAGE,
+    QUERY,
     QUERY_CONTROL,
-    INIT_PROC,
+    READ,
     DUMP_MEMORY,    
     EXIT,
-    WORKER,
+    SYSCALL_ERROR,
     SYSCALL_OK,
-    ERROR_EJECUCION,
+    ERROR_EJECUCION
 }op_code;
 
 
@@ -173,9 +195,9 @@ typedef struct {
     int accesos_tablas_paginas;
     int instrucciones_solicitadas;
     int bajadas_swap;
-    int subidas_memoria;
-    int lecturas_memoria;
-    int escrituras_memoria;
+    int subidas_storage;
+    int lecturas_storage;
+    int escrituras_storage;
 } t_metricas_proceso;
 
 // Estructura para proceso

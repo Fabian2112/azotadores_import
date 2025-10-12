@@ -1,71 +1,47 @@
-# ==============================
-#  Makefile del módulo MASTER
-# ==============================
+# =========================
+# Makefile para Master
+# =========================
 
-PROJECT = master
-BUILD_DIR = obj
+# Compilador y flags
+CC = gcc
+CFLAGS = -g -Wall -Wextra -I./include -I../utils/include
+
+# Nota: orden de librerías importante, y agregamos OpenSSL (-lcrypto)
+LDFLAGS = -L../utils/lib -lcommons -lutils -lpthread -lcrypto
+
+# Carpetas
 SRC_DIR = src
+OBJ_DIR = obj
 BIN_DIR = bin
 
-# ------------------------------
-# Paths a otros módulos
-# ------------------------------
-UTILS_DIR = ../utils
+# Archivos
+MASTER_SRC = $(SRC_DIR)/master.c
+MASTER_OBJ = $(OBJ_DIR)/master.o
+MASTER_BIN = $(BIN_DIR)/master
 
-# ------------------------------
-# Compilador y flags
-# ------------------------------
-CC = gcc
-CFLAGS = -g -Wall -Wextra -DDEBUG \
-         -I$(SRC_DIR) \
-         -I$(UTILS_DIR)/include \
-         -I./include \
-         -I/usr/local/include
+# ==================================
+# Reglas
+# ==================================
 
-LDFLAGS = -L$(UTILS_DIR)/lib -L/usr/local/lib
-LIBS = -lutils -lpthread
+all: $(MASTER_BIN)
 
-# ------------------------------
-# Archivos fuente y objetos
-# ------------------------------
-SRCS = $(wildcard $(SRC_DIR)/*.c)
-OBJS = $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
-
-# ------------------------------
-# Target principal
-# ------------------------------
-all: $(BIN_DIR)/$(PROJECT)
-
-# ------------------------------
-# Enlace final
-# ------------------------------
-$(BIN_DIR)/$(PROJECT): $(OBJS)
+# =========================
+# Compilar master
+# =========================
+$(MASTER_BIN): $(MASTER_OBJ)
 	@mkdir -p $(BIN_DIR)
-	@echo "🔧 Enlazando $(PROJECT)..."
-	$(CC) $(OBJS) -o $@ $(LDFLAGS) $(LIBS)
+	$(CC) $^ -o $@ $(LDFLAGS)
+	@echo "🔧 Master enlazado"
 
-# ------------------------------
-# Compilación de objetos
-# ------------------------------
-$(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
-	@mkdir -p $(BUILD_DIR)
-	@echo "🧩 Compilando $<..."
+$(MASTER_OBJ): $(MASTER_SRC)
+	@mkdir -p $(OBJ_DIR)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-# ------------------------------
-# Limpieza
-# ------------------------------
+# =========================
+# Limpiar
+# =========================
 clean:
-	@echo "🧹 Limpiando archivos generados..."
-	rm -rf $(BUILD_DIR) $(BIN_DIR)
+	rm -rf $(OBJ_DIR)/* $(BIN_DIR)/*
+	@echo "🧹 Limpieza completada"
 
-# ------------------------------
-# Dependencia: compilar utils primero
-# ------------------------------
-.PHONY: all clean utils
-
-utils:
-	@$(MAKE) -C $(UTILS_DIR)
-
-# Compilar todo el proyecto (utils + master)
-rebuild: clean utils all
+.PHONY: all clean

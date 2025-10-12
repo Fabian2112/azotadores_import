@@ -34,7 +34,7 @@ int main(int argc, char* argv[]) {
     }
     
     // Inicializar logger
-    logger = log_create("master.log", "Master", true, 
+    t_log* logger = log_create("master.log", "Master", true, 
                         log_level_from_string(config_global->log_level));
     
     if (logger == NULL) {
@@ -336,6 +336,7 @@ void* atender_worker(void* args) {
 }
 
 void* proceso_aging(void* args) {
+    (void)args;  // no usado
     log_info(logger, "Proceso de aging iniciado");
     
     while (sistema_activo) {
@@ -671,7 +672,7 @@ void procesar_mensajes_worker(t_worker* worker) {
         
         switch (cod_op) {
             case MENSAJE_LECTURA:
-                procesar_lectura_worker(worker);
+                procesar_lectura_worker(logger, worker);
                 break;
                 
             case QUERY_FINALIZADA:
@@ -690,10 +691,11 @@ void procesar_mensajes_worker(t_worker* worker) {
     }
 }
 
-void procesar_lectura_worker(t_log logger,t_worker* worker) {
-    t_paquete* paquete = recibir_paquete(worker->socket_worker);
+void procesar_lectura_worker(t_log* logger, t_worker* worker) {
+    // Recibir la lista directamente usando la función existente
+    t_list* lista_lectura = recibir_paquete(logger, worker->socket_worker);
     
-    if (paquete == NULL) {
+    if (lista_lectura == NULL) {
         log_error(logger, "Error al recibir lectura del Worker %d", worker->worker_id);
         return;
     }
@@ -702,14 +704,48 @@ void procesar_lectura_worker(t_log logger,t_worker* worker) {
     t_query* query = buscar_query_por_id(worker->query_actual);
     
     if (query != NULL && !query->cancelada) {
-        // Reenviar lectura al Query Control
+        // Crear paquete para reenviar al Query Control
+        t_paquete* paquete = crear_paquete(MENSAJE_LECTURA, logger);
+        
+        // Serializar la lista en el buffer del paquete
+        paquete->buffer->size = 0;
+        
+        // Calcular tamaño total necesario
+        for (int i = 0; i < list_size(lista_lectura); i++) {
+            char* elemento = list_get(lista_lectura, i);
+            int tam_elemento = strlen(elemento) + 1;
+            paquete->buffer->size += sizeof(int) + tam_elemento;
+        }
+        
+        // Reservar memoria para el stream
+        paquete->buffer->stream = malloc(paquete->buffer->size);
+        int desplazamiento = 0;
+        
+        // Serializar cada elemento
+        for (int i = 0; i < list_size(lista_lectura); i++) {
+            char* elemento = list_get(lista_lectura, i);
+            int tam_elemento = strlen(elemento) + 1;
+            
+            // Copiar tamaño
+            memcpy(paquete->buffer->stream + desplazamiento, &tam_elemento, sizeof(int));
+            desplazamiento += sizeof(int);
+            
+            // Copiar contenido
+            memcpy(paquete->buffer->stream + desplazamiento, elemento, tam_elemento);
+            desplazamiento += tam_elemento;
+        }
+        
+        // Enviar al Query Control
         enviar_paquete(paquete, query->socket_query_control);
         logging_envio_lectura(query->query_id, worker->worker_id);
+        
+        eliminar_paquete(paquete);
     }
     
     pthread_mutex_unlock(&mutex_queries);
     
-    eliminar_paquete(paquete);
+    // Liberar la lista recibida
+    list_destroy_and_destroy_elements(lista_lectura, free);
 }
 
 void procesar_finalizacion_worker(t_worker* worker) {
@@ -730,7 +766,8 @@ void procesar_finalizacion_worker(t_worker* worker) {
 }
 
 void procesar_error_worker(t_worker* worker) {
-    char* mensaje_error = recibir_string(worker->socket_worker);
+    // Corregir orden de parámetros: primero socket, luego logger
+    char* mensaje_error = recibir_string(worker->socket_worker, logger);
     
     pthread_mutex_lock(&mutex_queries);
     t_query* query = buscar_query_por_id(worker->query_actual);

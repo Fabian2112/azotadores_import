@@ -6,7 +6,6 @@ bool instruccion_disponible = false;
 bool conexion_activa = true;
 bool syscall_en_proceso = false;
 t_log* logger_conexiones = NULL;
-t_datos_kernel datos_kernel = {NULL, 0};
 int total_marcos;
 bool* marcos_libres;
 t_dictionary* procesos_activos;

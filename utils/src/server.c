@@ -1,7 +1,4 @@
-
 #include "server.h"
-
-t_log* logger = NULL;
 
 
 int iniciar_servidor(t_log* logger, int puerto)
@@ -671,4 +668,75 @@ int start_server(void* storage, t_log* logger) {
     // Nunca llega acá, pero es buena práctica cerrar el socket
     close(server_fd);
     return 0;
+}
+
+// =========================
+// Función recibir_string
+// =========================
+char* recibir_string(int socket_cliente, t_log* logger) {
+    if (socket_cliente <= 0) {
+        if (logger) log_error(logger, "Socket inválido en recibir_string: %d", socket_cliente);
+        return NULL;
+    }
+
+    int size;
+    ssize_t bytes_recibidos = recv(socket_cliente, &size, sizeof(int), MSG_WAITALL);
+    if (bytes_recibidos != sizeof(int) || size <= 0) {
+        if (logger) log_error(logger, "Error al recibir tamaño de string. Recibidos: %zd, esperados: %zu", bytes_recibidos, sizeof(int));
+        return NULL;
+    }
+
+    char* buffer = malloc(size + 1);
+    if (!buffer) {
+        if (logger) log_error(logger, "Error al asignar memoria para string de %d bytes", size);
+        return NULL;
+    }
+
+    bytes_recibidos = recv(socket_cliente, buffer, size, MSG_WAITALL);
+    if (bytes_recibidos != size) {
+        if (logger) log_error(logger, "Error al recibir string. Recibidos: %zd, esperados: %d", bytes_recibidos, size);
+        free(buffer);
+        return NULL;
+    }
+
+    buffer[size] = '\0'; // asegurar terminación
+    if (logger) log_info(logger, "String recibido: %s", buffer);
+    return buffer;
+}
+
+// =========================
+// Función handle_client
+// =========================
+void* handle_client(void* arg) {
+    client_context_t* context = (client_context_t*)arg;
+    t_log* logger = context->logger;
+    int socket_cliente = context->server_socket;
+    //void* storage = context->storage;
+
+    if (logger) log_info(logger, "Manejando cliente en socket %d", socket_cliente);
+
+    while (1) {
+        // Recibir operación
+        int cod_op = recibir_operacion(logger, socket_cliente);
+        if (cod_op <= 0) {
+            if (logger) log_info(logger, "Cliente desconectado o error al recibir operación (fd=%d)", socket_cliente);
+            break;
+        }
+
+        // Ejemplo de manejo: recibir un string
+        char* mensaje = recibir_string(socket_cliente, logger);
+        if (mensaje) {
+            if (logger) log_info(logger, "Procesando mensaje del cliente: %s", mensaje);
+            free(mensaje);
+        } else {
+            if (logger) log_warning(logger, "No se pudo recibir mensaje del cliente.");
+        }
+
+
+    }
+
+    close(socket_cliente);
+    if (logger) log_info(logger, "Cliente desconectado, socket cerrado (fd=%d)", socket_cliente);
+    free(context);
+    return NULL;
 }

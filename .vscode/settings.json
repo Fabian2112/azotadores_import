@@ -60,6 +60,7 @@
     "master.h": "c",
     "cliente.h": "c",
     "query.h": "c",
-    "conexion.h": "c"
+    "conexion.h": "c",
+    "server.h": "c"
   }
 }
