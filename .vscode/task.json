@@ -1,0 +1,54 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+      {
+        "label": "Build Worker",
+        "type": "shell",
+        "command": "make",
+        "args": ["-C", "worker"],
+        "group": {
+          "kind": "build",
+          "isDefault": true
+        },
+        "problemMatcher": "$gcc",
+        "presentation": {
+          "reveal": "always",
+          "panel": "shared"
+        }
+      },
+      {
+        "label": "Clean Worker",
+        "type": "shell",
+        "command": "make",
+        "args": ["-C", "worker", "clean"],
+        "group": "none",
+        "presentation": {
+          "reveal": "always",
+          "panel": "shared"
+        }
+      },
+      {
+        "label": "Run Worker",
+        "type": "shell",
+        "command": "./bin/worker",
+        "args": [
+          "worker.config",
+          "1"
+        ],
+        "options": {
+          "cwd": "${workspaceFolder}/worker"
+        },
+        "group": {
+          "kind": "test",
+          "isDefault": true
+        },
+        "presentation": {
+          "reveal": "always",
+          "panel": "shared",
+          "clear": true
+        },
+        "problemMatcher": []
+      }
+    ]
+  }
+  

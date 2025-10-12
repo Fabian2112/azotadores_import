@@ -1,0 +1,14 @@
+{
+    "files.associations": {
+        "worker.h": "c",
+        "cstdlib": "c",
+        "log.h": "c",
+        "stdio.h": "c",
+        "utils.h": "c",
+        "netdb.h": "c",
+        "string.h": "c",
+        "protocolo.h": "c",
+        "limits.h": "c",
+        "queryhelper.h": "c"
+    }
+}

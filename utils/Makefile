@@ -23,6 +23,9 @@ AR=ar
 ARFLAGS=rcs
 MAKE=make --no-print-directory
 
+# Enable POSIX 2001 for struct addrinfo and getaddrinfo()
+CFLAGS += -D_POSIX_C_SOURCE=200112L
+
 # Set prerrequisites
 SRCS_C += $(shell find src -iname "*.c")
 SRCS_H += $(shell find src -iname "*.h")

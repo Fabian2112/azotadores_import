@@ -1,34 +1,62 @@
-#include <stdlib.h>
-#include <string.h>
-#include <stdint.h>
-#include <unistd.h>
-#include <commons/log.h>
-#include <commons/config.h>
-#include <utils/hello.h>     
-#include <utils/protocolo.h>
-
-
+#include "worker.h"
 
 // Variables GLOBALES
 t_log* logger = NULL;
 t_config* config = NULL;
 int socket_storage = -1;
 int socket_master  = -1;
-uint32_t BLOCK_SIZE = 0;
+uint32_t BLOCK_SIZE_BYTES = 0;
 char* WORKER_ID = NULL;
+static bool IS_MOCK = false;
 
 // ---- Inicialización ----
 void iniciar_worker(const char* config_path, const char* log_path, const char* worker_id) {
-    logger = iniciar_logger((char*)log_path, "WORKER");
-    config = leer_config((char*)config_path);
+    logger = iniciar_logger(log_path, "WORKER");
+    config = iniciar_config(config_path);
+    
+    //codigo para testear worker sin otros modulos
+    const char* mode = config_get_string_value(config, "MODE");
+    IS_MOCK = (mode && strcmp(mode, "MOCK") == 0);
+    //
 
     WORKER_ID = strdup(worker_id);
 
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
 }
 
+t_log* iniciar_logger(char* log_path, char* process_name)
+{
+	t_log* nuevo_logger = log_create(log_path, process_name, 1, LOG_LEVEL_INFO);
+	
+	if(nuevo_logger == NULL){
+		perror("Hubo un error al crear el logger");
+		exit(EXIT_FAILURE);
+	}
+
+	return nuevo_logger;
+}
+
+t_config* iniciar_config(char* config_path)
+{	
+	t_config* nuevo_config = config_create(config_path);
+
+	if(nuevo_config == NULL){
+		perror("Error al cargar el config");
+		exit(EXIT_FAILURE);
+	}
+
+	return nuevo_config;
+}
+
 // ---- Conectar y pedir block size al Storage ----
 int conectar_storage(void) {
+    //codigo para testear worker sin otros modulos
+    if (IS_MOCK) { 
+        log_info(logger, "[MOCK] Saltando conexión a Storage");
+        return 0;
+    }
+    //
+
     char* ip_storage = config_get_string_value(config, "IP_STORAGE");
     char* puerto_storage = config_get_string_value(config, "PUERTO_STORAGE");
 
@@ -43,6 +71,14 @@ int conectar_storage(void) {
 }
 
 int handshake_storage_pedir_blocksize(void) {
+    //codigo para testear worker sin otros modulos
+    if (IS_MOCK) {
+        BLOCK_SIZE_BYTES = (uint32_t) config_get_int_value(config, "BLOCK_SIZE_MOCK");
+        log_info(logger, "[MOCK] BLOCK_SIZE=%u", BLOCK_SIZE_BYTES);
+        return 0;
+    }
+    //
+
     // Enviar petición GET_BLOCK_SIZE 
     t_paquete* p = crear_paquete(GET_BLOCK_SIZE);
     enviar_paquete(p, socket_storage);
@@ -64,8 +100,8 @@ int handshake_storage_pedir_blocksize(void) {
 
     uint32_t size;
     memcpy(&size, resp->buffer, sizeof(uint32_t));
-    BLOCK_SIZE = size;
-    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", BLOCK_SIZE);
+    BLOCK_SIZE_BYTES = size;
+    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", BLOCK_SIZE_BYTES);
 
     eliminar_paquete(resp);
     return 0;
@@ -73,6 +109,13 @@ int handshake_storage_pedir_blocksize(void) {
 
 // ---- Conectar al Master y enviar ID ----
 int conectar_master(void) {
+    //codigo para testear worker sin otros modulos
+    if (IS_MOCK) {
+        log_info(logger, "[MOCK] Saltando conexión a Master");
+        return 0;
+    }
+    //
+
     char* ip_master = config_get_string_value(config, "IP_MASTER");
     char* puerto_master = config_get_string_value(config, "PUERTO_MASTER");
 
@@ -87,6 +130,13 @@ int conectar_master(void) {
 }
 
 int handshake_master_enviar_id(void) {
+    //codigo para testear worker sin otros modulos
+    if (IS_MOCK) {
+        log_info(logger, "[MOCK] Handshake Master omitido");
+        return 0;
+    }
+    //
+
     // Enviar HANDSHAKE_WORKER con el ID del worker
     t_paquete* p = crear_paquete(HANDSHAKE_WORKER);
     agregar_a_paquete(p, WORKER_ID, strlen(WORKER_ID) + 1);
@@ -131,11 +181,24 @@ void bucle_escuchar_master(void) {
 
         switch (cod) {
             case ASSIGN_QUERY: {
-                // recibir paquete con datos: QUERY_ID, PATH, PC (convenio que acuerden)
                 t_paquete* paquete = recibir_paquete(socket_master);
                 if (!paquete) break;
-                // parsear paquete->buffer segun su formato (ej: lista de strings)
-                log_info(logger, "Recibida orden ASSIGN_QUERY (debes implementar su parseo)");
+
+                log_info(logger, "Recibida orden ASSIGN_QUERY");                
+                t_query query;
+
+                int offset = 0;
+                memcpy(&query.id, paquete->buffer + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+                memcpy(&query.pc, paquete->buffer + offset, sizeof(uint32_t));
+                offset += sizeof(uint32_t);
+                query.path = strdup(paquete->buffer + offset);
+
+                log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", query.id, query.path);
+
+                ejecutar_query(&query);
+
+                free(query.path);
                 eliminar_paquete(paquete);
                 break;
             }
@@ -147,6 +210,46 @@ void bucle_escuchar_master(void) {
         }
     }
 }
+
+// ---- Ejecutar Query ----
+void ejecutar_query(t_query* q) {
+    const char* base_path = config_get_string_value(config, "PATH_QUERIES");
+    char fullpath[PATH_MAX];
+    
+    snprintf(fullpath, sizeof(fullpath), "%s/%s", base_path, q->path);
+    log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", q->id, fullpath);
+
+    FILE* file = fopen(fullpath, "r");
+    if (!file) {
+        log_error(logger, "No se pudo abrir la query: %s", fullpath);
+        return;
+    }
+
+    char* line = NULL;
+    size_t len = 0;
+    uint32_t pc = 0;
+
+    while (getline(&line, &len, file) != -1) {
+        pc++;
+        if (pc <= q->pc) continue;  // si reanuda una query desalojada
+        
+        line[strcspn(line, "\n")] = '\0'; // limpiar salto de línea
+        if (strlen(line) == 0) continue;  // ignorar líneas vacías
+
+        log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
+        ejecutar_instruccion(q->id, line);
+        log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
+
+        // TODO: parsear y ejecutar realmente cada instrucción
+    }
+
+    free(line);
+    fclose(file);
+    free(fullpath);
+
+    log_info(logger, "## Query %u: Finalizada.", q->id);
+}
+
 
 // ---- Cleanup ----
 void finalizar_worker(void) {

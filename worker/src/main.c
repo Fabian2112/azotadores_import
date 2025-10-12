@@ -13,24 +13,16 @@ int main(int argc, char* argv[]) {
     saludar("worker");
 
     // Paths para pasar al iniciar logger 
-    iniciar_worker(cfg, "../src/worker.log", id);
+    iniciar_worker(cfg, "/home/utnso/Desktop/tp-2025-2c-azotadores/worker/worker.log", id);
 
-    if (conectar_storage() != 0) {
-        finalizar_worker();
-        return EXIT_FAILURE;
-    }
-    if (handshake_storage_pedir_blocksize() != 0) {
+    if (conectar_storage() != 0 || handshake_storage_pedir_blocksize() != 0) {
         finalizar_worker();
         return EXIT_FAILURE;
     }
 
-    if (conectar_master() != 0) {
+    if (conectar_master() != 0 || handshake_master_enviar_id() != 0) {
         finalizar_worker();
         return EXIT_FAILURE;
-    }
-    if (handshake_master_enviar_id() != 0) {
-        //aca se puede elegir seguir o finalizar segun protocolo
-        log_warning(logger, "Handshake con Master falló");
     }
 
     // Quedarse escuchando instrucciones del Master
