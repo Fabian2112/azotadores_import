@@ -1,4 +1,4 @@
-#include "worker.h"   
+#include "worker.h"
 #include <stdio.h>
 
 int main(int argc, char* argv[]) {
@@ -7,8 +7,8 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
-    const char* cfg = argv[1];
-    const char* id  = argv[2];
+    char* cfg = argv[1];
+    char* id  = argv[2];
 
     saludar("worker");
 

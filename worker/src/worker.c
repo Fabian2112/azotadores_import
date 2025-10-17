@@ -10,7 +10,7 @@ char* WORKER_ID = NULL;
 static bool IS_MOCK = false;
 
 // ---- Inicialización ----
-void iniciar_worker(const char* config_path, const char* log_path, const char* worker_id) {
+void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     logger = iniciar_logger(log_path, "WORKER");
     config = iniciar_config(config_path);
     
@@ -245,16 +245,14 @@ void ejecutar_query(t_query* q) {
 
     free(line);
     fclose(file);
-    free(fullpath);
-
     log_info(logger, "## Query %u: Finalizada.", q->id);
 }
 
 
 // ---- Cleanup ----
 void finalizar_worker(void) {
-    if (socket_master != -1) close(socket_master);
-    if (socket_storage != -1) close(socket_storage);
+    if (socket_master != -1) liberar_conexion(socket_master);
+    if (socket_storage != -1) liberar_conexion(socket_storage);
     if (config) config_destroy(config);
     if (logger) log_destroy(logger);
     if (WORKER_ID) free(WORKER_ID);

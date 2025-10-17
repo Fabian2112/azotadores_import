@@ -22,6 +22,6 @@ typedef enum {
 } t_instruccion;
 
 
-void ejecutar_instruccion(uint32_t id, const char* line, t_log* logger);
+void ejecutar_instruccion(uint32_t id, const char* line);
 
 #endif /* QUERY_HELPER_H_ */

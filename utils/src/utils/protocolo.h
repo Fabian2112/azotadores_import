@@ -1,7 +1,6 @@
 #ifndef PROTOCOLO_H
 #define PROTOCOLO_H
 
-#define _POSIX_C_SOURCE 200112L
 #include<stdio.h>
 #include<stdlib.h>
 #include<signal.h>
@@ -19,7 +18,17 @@ typedef enum {
     GET_BLOCK_SIZE,
     BLOCK_SIZE,
     ASSIGN_QUERY,
-    DESALOJO
+    DESALOJO,
+    OP_CREATE,
+    OP_TRUNCATE,
+    OP_WRITE,
+    OP_READ,
+    OP_TAG,
+    OP_COMMIT,
+    OP_FLUSH,
+    OP_DELETE,
+    OP_END,
+    OP_OK
 } op_code;
 
 // struct Paquete
@@ -63,5 +72,8 @@ void eliminar_paquete(t_paquete* paquete);
 
 // Recibir sólo el código de operación
 int recibir_operacion(int socket_fd);
+
+// Liberar conexion
+void liberar_conexion(int socket_cliente);
 
 #endif

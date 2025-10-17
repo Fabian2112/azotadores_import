@@ -9,6 +9,7 @@
         "string.h": "c",
         "protocolo.h": "c",
         "limits.h": "c",
-        "queryhelper.h": "c"
+        "queryhelper.h": "c",
+        "config.h": "c"
     }
 }

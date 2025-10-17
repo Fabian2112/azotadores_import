@@ -10,6 +10,7 @@
 #include <utils/hello.h>     
 #include <utils/protocolo.h>
 #include <linux/limits.h>
+#include "queryHelper.h"
 
 // Variables globales que usa worker.c
 extern t_log* logger;
@@ -20,7 +21,7 @@ extern uint32_t BLOCK_SIZE_BYTES;
 extern char* WORKER_ID;
 
 // ---- Inicialización ----
-void iniciar_worker(const char* config_path, const char* log_path, const char* worker_id);
+void iniciar_worker(char* config_path, char* log_path, char* worker_id);
 t_log* iniciar_logger(char* log_path, char* process_name);
 t_config* iniciar_config(char* config_path);
 

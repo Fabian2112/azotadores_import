@@ -1,31 +1,20 @@
 #include "queryHelper.h"
+#include "worker.h"
 
-static char** dividir_en_tokens(const char* line, int* count_out) {
-    char* copia = strdup(line);
-    char** tokens = NULL;
-    int count = 0;
+static t_instruccion instruccion_from_string(const char* str);
+static const char* instruccion_to_string(t_instruccion inst);
+static void ejecutar_CREATE(uint32_t id, char* file_tag);
+static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size);
+static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido);
+static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size);
+static void ejecutar_TAG(uint32_t id, char* origen, char* destino);
+static void ejecutar_COMMIT(uint32_t id, char* file_tag);
+static void ejecutar_FLUSH(uint32_t id, char* file_tag);
+static void ejecutar_DELETE(uint32_t id, char* file_tag);
+static void ejecutar_END(uint32_t id);
 
-    char* token = strtok(copia, " ");
-    while (token) {
-        tokens = realloc(tokens, sizeof(char*) * (count + 1));
-        tokens[count++] = strdup(token);
-        token = strtok(NULL, " ");
-    }
 
-    tokens = realloc(tokens, sizeof(char*) * (count + 1));
-    tokens[count] = NULL;  // último = NULL
-    *count_out = count;
-    free(copia);
-    return tokens;
-}
-
-static void liberar_tokens(char** tokens) {
-    for (int i = 0; tokens[i]; i++)
-        free(tokens[i]);
-    free(tokens);
-}
-
-static void ejecutar_instruccion(uint32_t id, const char* line, t_log* logger) {
+void ejecutar_instruccion(uint32_t id, const char* line) {
     if (!line || strlen(line) == 0) return;
 
     char* copia = strdup(line);
@@ -107,16 +96,63 @@ static const char* instruccion_to_string(t_instruccion inst) {
     }
 }
 
-static void ejecutar_CREATE(uint32_t id, char* file_tag) {
-    // TODO: en modo real → enviar petición CREATE al Storage
+void enviar_mensaje(op_code codigo, void* buffer, size_t size, int socket) {
+    t_paquete* paquete = crear_paquete(codigo);
+    agregar_a_paquete(paquete, buffer, size);
+    enviar_paquete(paquete, socket);
+    eliminar_paquete(paquete);
 }
 
-static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size) {
-    // TODO: convertir size a int si es necesario y enviar a Storage
+static void ejecutar_CREATE(uint32_t id, char* file_tag) {
+    log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
+
+    t_paquete* paquete = crear_paquete(OP_CREATE);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    op_code respuesta = recibir_operacion(socket_storage);
+    if (respuesta == OP_OK)
+        log_info(logger, "CREATE %s exitoso", file_tag);
+    else
+        log_error(logger, "Fallo CREATE %s", file_tag);
+}
+
+static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
+    int32_t size = (uint32_t)atoi(size_str);
+    log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
+
+    t_paquete* paquete = crear_paquete(OP_TRUNCATE);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    agregar_a_paquete(paquete, &size, sizeof(uint32_t));
+
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    op_code respuesta = recibir_operacion(socket_storage);
+    if (respuesta == OP_OK)
+        log_info(logger, "TRUNCATE %s exitoso", file_tag);
+    else
+        log_error(logger, "Fallo TRUNCATE %s", file_tag);
 }
 
 static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido) {
-    // TODO: escribir en memoria interna o Storage
+    uint32_t dir = (uint32_t)atoi(direccion);
+    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u contenido='%s'", id, file_tag, dir, contenido);
+
+    t_paquete* paquete = crear_paquete(OP_WRITE);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    agregar_a_paquete(paquete, &dir, sizeof(uint32_t));
+    agregar_a_paquete(paquete, contenido, (int)strlen(contenido) + 1);
+
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    op_code respuesta = recibir_operacion(socket_storage);
+    if (respuesta == OP_OK)
+        log_info(logger, "WRITE %s (dir=%u) exitoso", file_tag, dir);
+    else
+        log_error(logger, "Fallo WRITE %s (dir=%u)", file_tag, dir);
 }
 
 static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size) {

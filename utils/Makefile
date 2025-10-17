@@ -25,6 +25,7 @@ MAKE=make --no-print-directory
 
 # Enable POSIX 2001 for struct addrinfo and getaddrinfo()
 CFLAGS += -D_POSIX_C_SOURCE=200112L
+CFLAGS += -D_POSIX_C_SOURCE=200809L
 
 # Set prerrequisites
 SRCS_C += $(shell find src -iname "*.c")
