@@ -111,11 +111,13 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    op_code respuesta = recibir_operacion(socket_storage);
-    if (respuesta == OP_OK)
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
         log_info(logger, "CREATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo CREATE %s", file_tag);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
@@ -125,15 +127,16 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     t_paquete* paquete = crear_paquete(OP_TRUNCATE);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
-
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    op_code respuesta = recibir_operacion(socket_storage);
-    if (respuesta == OP_OK)
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
         log_info(logger, "TRUNCATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo TRUNCATE %s", file_tag);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido) {
@@ -144,37 +147,129 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* c
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     agregar_a_paquete(paquete, &dir, sizeof(uint32_t));
     agregar_a_paquete(paquete, contenido, (int)strlen(contenido) + 1);
-
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    op_code respuesta = recibir_operacion(socket_storage);
-    if (respuesta == OP_OK)
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
         log_info(logger, "WRITE %s (dir=%u) exitoso", file_tag, dir);
     else
         log_error(logger, "Fallo WRITE %s (dir=%u)", file_tag, dir);
+
+    eliminar_paquete(respuesta);
 }
 
-static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size) {
-    // TODO: leer desde memoria interna o Storage
+static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size_str) {
+    uint32_t dir = (uint32_t)atoi(direccion);
+    uint32_t size = (uint32_t)atoi(size_str);
+    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u", id, file_tag, dir, size);
+
+    t_paquete* paquete = crear_paquete(OP_READ);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    agregar_a_paquete(paquete, &dir, sizeof(uint32_t));
+    agregar_a_paquete(paquete, &size, sizeof(uint32_t));
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK) {
+        char* contenido = malloc(respuesta->size + 1);
+        memcpy(contenido, respuesta->buffer, respuesta->size);
+        contenido[respuesta->size] = '\0';
+        log_info(logger, "READ %s (dir=%u, size=%u) -> '%s'", file_tag, dir, size, contenido);
+        free(contenido);
+    }
+    else
+        log_error(logger, "Fallo READ %s (dir=%u, size=%u)", file_tag, dir, size);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
-    // TODO: clonar tag en Storage
+    log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
+
+    t_paquete* paquete = crear_paquete(OP_TAG);
+    agregar_a_paquete(paquete, origen, (int)strlen(origen) + 1);
+    agregar_a_paquete(paquete, destino, (int)strlen(destino) + 1);
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+        log_info(logger, "TAG %s -> %s exitoso", origen, destino);
+    else
+        log_error(logger, "Fallo TAG %s -> %s", origen, destino);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
-    // TODO: marcar File:Tag como COMMITED
+    log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
+
+    t_paquete* paquete = crear_paquete(OP_COMMIT);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+        log_info(logger, "COMMIT %s exitoso", file_tag);
+    else
+        log_error(logger, "Fallo COMMIT %s", file_tag);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
-    // TODO: persistir los cambios de Memoria Interna a Storage
+     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
+
+    t_paquete* paquete = crear_paquete(OP_FLUSH);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+        log_info(logger, "FLUSH %s exitoso", file_tag);
+    else
+        log_error(logger, "Fallo FLUSH %s", file_tag);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_DELETE(uint32_t id, char* file_tag) {
-    // TODO: eliminar el File:Tag en Storage
+    log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
+
+    t_paquete* paquete = crear_paquete(OP_DELETE);
+    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
+    enviar_paquete(paquete, socket_storage);
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_storage);
+
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+        log_info(logger, "DELETE %s exitoso", file_tag);
+    else
+        log_error(logger, "Fallo DELETE %s", file_tag);
+
+    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_END(uint32_t id) {
-    // TODO: notificar al Master fin de Query
+    log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
+
+    t_paquete* paquete = crear_paquete(OP_END);
+    enviar_paquete(paquete, socket_master); // se asume comunicación con Master
+    eliminar_paquete(paquete);
+
+    t_paquete* respuesta = recibir_paquete(socket_master);
+        
+    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+        log_info(logger, "END exitoso - fin de query %u", id);
+    else
+        log_error(logger, "Fallo END - query %u", id);
+
+    eliminar_paquete(respuesta);
 }
