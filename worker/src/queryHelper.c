@@ -12,7 +12,7 @@ static void ejecutar_COMMIT(uint32_t id, char* file_tag);
 static void ejecutar_FLUSH(uint32_t id, char* file_tag);
 static void ejecutar_DELETE(uint32_t id, char* file_tag);
 static void ejecutar_END(uint32_t id);
-
+static bool paquete_es_ok(t_paquete* paquete);
 
 void ejecutar_instruccion(uint32_t id, const char* line) {
     if (!line || strlen(line) == 0) return;
@@ -112,7 +112,7 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     eliminar_paquete(paquete);
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "CREATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo CREATE %s", file_tag);
@@ -131,7 +131,7 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     eliminar_paquete(paquete);
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "TRUNCATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo TRUNCATE %s", file_tag);
@@ -151,7 +151,7 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* c
     eliminar_paquete(paquete);
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "WRITE %s (dir=%u) exitoso", file_tag, dir);
     else
         log_error(logger, "Fallo WRITE %s (dir=%u)", file_tag, dir);
@@ -172,7 +172,7 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* si
     eliminar_paquete(paquete);
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK) {
+    if (paquete_es_ok(respuesta)) {
         char* contenido = malloc(respuesta->size + 1);
         memcpy(contenido, respuesta->buffer, respuesta->size);
         contenido[respuesta->size] = '\0';
@@ -195,7 +195,7 @@ static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     eliminar_paquete(paquete);
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "TAG %s -> %s exitoso", origen, destino);
     else
         log_error(logger, "Fallo TAG %s -> %s", origen, destino);
@@ -213,7 +213,7 @@ static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
 
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "COMMIT %s exitoso", file_tag);
     else
         log_error(logger, "Fallo COMMIT %s", file_tag);
@@ -231,7 +231,7 @@ static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
 
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "FLUSH %s exitoso", file_tag);
     else
         log_error(logger, "Fallo FLUSH %s", file_tag);
@@ -249,7 +249,7 @@ static void ejecutar_DELETE(uint32_t id, char* file_tag) {
 
     t_paquete* respuesta = recibir_paquete(socket_storage);
 
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "DELETE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo DELETE %s", file_tag);
@@ -266,10 +266,15 @@ static void ejecutar_END(uint32_t id) {
 
     t_paquete* respuesta = recibir_paquete(socket_master);
         
-    if(respuesta != NULL && respuesta->codigo_operacion == OP_OK)
+    if (paquete_es_ok(respuesta))
         log_info(logger, "END exitoso - fin de query %u", id);
     else
         log_error(logger, "Fallo END - query %u", id);
 
     eliminar_paquete(respuesta);
+}
+
+static bool paquete_es_ok(t_paquete* paquete) {
+    return paquete != NULL && paquete->codigo_operacion == OP_OK;
+    // aca se podria agregar logica para verificar si la conexion con storage sigue estando ok, y si no finalizar el worker?
 }

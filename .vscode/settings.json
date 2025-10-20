@@ -10,6 +10,8 @@
         "protocolo.h": "c",
         "limits.h": "c",
         "queryhelper.h": "c",
-        "config.h": "c"
+        "config.h": "c",
+        "memoryhelper.h": "c",
+        "list.h": "c"
     }
 }
