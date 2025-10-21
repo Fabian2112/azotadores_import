@@ -24,6 +24,7 @@ extern char* WORKER_ID;
 void iniciar_worker(char* config_path, char* log_path, char* worker_id);
 t_log* iniciar_logger(char* log_path, char* process_name);
 t_config* iniciar_config(char* config_path);
+void iniciar_memoria();
 
 // ---- Conexión y handshake con Storage ----
 int conectar_storage(void);

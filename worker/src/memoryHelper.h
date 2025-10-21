@@ -1,11 +1,12 @@
 #ifndef MEMORY_HELPER_H_
 #define MEMORY_HELPER_H_
 
-#include "worker.h"
 #include <stdbool.h>
+#include <commons/log.h>
 #include <commons/collections/list.h>
 #include <commons/string.h>
 #include <sys/time.h>
+#include <stdint.h>
 
 // ESTRUCTURAS
 typedef struct {

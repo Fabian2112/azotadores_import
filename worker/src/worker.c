@@ -48,6 +48,17 @@ t_config* iniciar_config(char* config_path)
 	return nuevo_config;
 }
 
+void iniciar_memoria(){
+    uint32_t tam_memoria = config_get_int_value(config, "TAM_MEMORIA");
+    uint32_t retardo = config_get_int_value(config, "RETARDO_MEMORIA");
+    char* algoritmo = config_get_string_value(config, "ALGORITMO_REEMPLAZO");
+    uint32_t tam_pagina = BLOCK_SIZE_BYTES;
+
+    log_info(logger, "Inicializando memoria interna: %u bytes, página=%u, retardo=%u ms, algoritmo=%s", tam_memoria, tam_pagina, retardo, algoritmo);
+
+    memory_init(tam_memoria, tam_pagina, retardo, algoritmo);
+}
+
 // ---- Conectar y pedir block size al Storage ----
 int conectar_storage(void) {
     //codigo para testear worker sin otros modulos
@@ -253,7 +264,10 @@ void ejecutar_query(t_query* q) {
 void finalizar_worker(void) {
     if (socket_master != -1) liberar_conexion(socket_master);
     if (socket_storage != -1) liberar_conexion(socket_storage);
+
+    memory_destroy();
+
     if (config) config_destroy(config);
     if (logger) log_destroy(logger);
-    if (WORKER_ID) free(WORKER_ID);
+    if (WORKER_ID) free(WORKER_ID);    
 }

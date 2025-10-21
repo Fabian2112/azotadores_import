@@ -1,4 +1,5 @@
 #include "queryHelper.h"
+#include "memoryHelper.h"
 #include "worker.h"
 
 static t_instruccion instruccion_from_string(const char* str);
@@ -61,7 +62,7 @@ void ejecutar_instruccion(uint32_t id, const char* line) {
             ejecutar_END(id);
             break;
         default:
-            log_warning(logger, "## Query %u: Instrucción desconocida o con argumentos insuficientes: %s", id, line);
+            log_info(logger, "## Query %u: Instrucción desconocida o con argumentos insuficientes: %s", id, line);
             break;
     }
 
@@ -139,50 +140,108 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     eliminar_paquete(respuesta);
 }
 
-static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido) {
-    uint32_t dir = (uint32_t)atoi(direccion);
-    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u contenido='%s'", id, file_tag, dir, contenido);
+static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
+    uint32_t direccion = (uint32_t)atoi(direccion_str);
+    uint32_t nro_pagina = direccion / BLOCK_SIZE_BYTES;
+    uint32_t offset = direccion % BLOCK_SIZE_BYTES;
 
-    t_paquete* paquete = crear_paquete(OP_WRITE);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    agregar_a_paquete(paquete, &dir, sizeof(uint32_t));
-    agregar_a_paquete(paquete, contenido, (int)strlen(contenido) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u (pag=%u, offset=%u) contenido='%s'", id, file_tag, direccion, nro_pagina, offset, contenido);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-    if (paquete_es_ok(respuesta))
-        log_info(logger, "WRITE %s (dir=%u) exitoso", file_tag, dir);
-    else
-        log_error(logger, "Fallo WRITE %s (dir=%u)", file_tag, dir);
+    t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
+    if (!pagina || !pagina->presente) {
+        log_info(logger, "PAGE FAULT en WRITE (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
 
-    eliminar_paquete(respuesta);
+        // Pido al Storage el contenido de esa pagina
+        t_paquete* paquete = crear_paquete(OP_READ);
+        agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
+        agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
+        enviar_paquete(paquete, socket_storage);
+        eliminar_paquete(paquete);
+
+        t_paquete* resp = recibir_paquete(socket_storage);
+        if (!resp) {
+            log_error(logger, "No se pudo recibir respuesta del Storage para %s (pag=%u)", file_tag, nro_pagina);
+            return;
+        }
+
+        if (!paquete_es_ok(resp)){
+            log_error(logger, "Fallo WRITE %s (dir=%u) en Storage. No se pudo obtener pagina pagina.", file_tag, direccion);
+            eliminar_paquete(resp);
+            return;
+        }
+
+        log_info(logger, "Página %u de %s cargada desde Storage", nro_pagina, file_tag);
+
+        memory_cargar_pagina(file_tag, nro_pagina, resp->buffer);
+        eliminar_paquete(resp);
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+    }
+
+    size_t len = strlen(contenido);
+    if (offset + len > BLOCK_SIZE_BYTES) {
+        log_info(logger, "WRITE supera el limite de pagina: file=%s pag=%u offset=%u len=%zu -> ajustado a %u", file_tag, nro_pagina, offset, len, BLOCK_SIZE_BYTES - offset);
+        len = BLOCK_SIZE_BYTES - offset;
+    }
+
+    void* ptr_marco = memory_get_marco_ptr(pagina->marco);
+    memcpy(ptr_marco + offset, contenido, len);
+
+    pagina->modificada = true;
+    pagina->usada = true;
+    pagina->last_used = memory_timestamp();
+
+    log_info(logger, "WRITE %s completado en memoria interna (pag=%u, offset=%u)", file_tag, nro_pagina, offset);
 }
 
-static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size_str) {
-    uint32_t dir = (uint32_t)atoi(direccion);
+static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
+    uint32_t direccion = (uint32_t)atoi(direccion_str);
     uint32_t size = (uint32_t)atoi(size_str);
-    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u", id, file_tag, dir, size);
+    uint32_t nro_pagina = direccion / BLOCK_SIZE_BYTES;
+    uint32_t offset = direccion % BLOCK_SIZE_BYTES;
 
-    t_paquete* paquete = crear_paquete(OP_READ);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    agregar_a_paquete(paquete, &dir, sizeof(uint32_t));
-    agregar_a_paquete(paquete, &size, sizeof(uint32_t));
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (pag=%u, offset=%u)", id, file_tag, direccion, size, nro_pagina, offset);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-    if (paquete_es_ok(respuesta)) {
-        char* contenido = malloc(respuesta->size + 1);
-        memcpy(contenido, respuesta->buffer, respuesta->size);
-        contenido[respuesta->size] = '\0';
-        log_info(logger, "READ %s (dir=%u, size=%u) -> '%s'", file_tag, dir, size, contenido);
-        free(contenido);
+    void* contenido = memory_leer(file_tag, nro_pagina);
+    if (!contenido) {
+        log_info(logger, "PAGE FAULT en READ (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
+
+        // pido bloque al Storage
+        t_paquete* paquete = crear_paquete(OP_READ);
+        agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
+        agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
+        enviar_paquete(paquete, socket_storage);
+        eliminar_paquete(paquete);
+
+        t_paquete* resp = recibir_paquete(socket_storage);
+        if (!resp) {
+            log_error(logger, "Fallo READ %s (dir=%u, size=%u)", file_tag, direccion, size);
+            return;
+        }
+
+        if (!paquete_es_ok(resp)){
+            log_error(logger, "Fallo al leer página %u desde Storage para %s", nro_pagina, file_tag);
+            eliminar_paquete(resp);
+            return;
+        }
+
+        memory_cargar_pagina(file_tag, nro_pagina, resp->buffer);
+        eliminar_paquete(resp);
+        contenido = memory_leer(file_tag, nro_pagina);
     }
-    else
-        log_error(logger, "Fallo READ %s (dir=%u, size=%u)", file_tag, dir, size);
 
-    eliminar_paquete(respuesta);
+    if (offset + size > BLOCK_SIZE_BYTES) {
+        log_info(logger, "READ supera el limite de pagina: file=%s pag=%u offset=%u size=%u -> ajustado a %u", file_tag, nro_pagina, offset, size, BLOCK_SIZE_BYTES - offset);
+        size = BLOCK_SIZE_BYTES - offset;
+    }
+
+    char* ptr_marco = memory_get_marco_ptr(((t_pagina*)memory_buscar_pagina(file_tag, nro_pagina))->marco);
+    char* buffer = malloc(size + 1);
+    memcpy(buffer, ptr_marco + offset, size);
+    buffer[size] = '\0';
+
+    log_info(logger, "READ %s -> '%s' (pag=%u, offset=%u, size=%u)", file_tag, buffer, nro_pagina, offset, size);
+
+    free(buffer);
 }
 
 static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {

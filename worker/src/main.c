@@ -20,6 +20,8 @@ int main(int argc, char* argv[]) {
         return EXIT_FAILURE;
     }
 
+    iniciar_memoria();
+
     if (conectar_master() != 0 || handshake_master_enviar_id() != 0) {
         finalizar_worker();
         return EXIT_FAILURE;
