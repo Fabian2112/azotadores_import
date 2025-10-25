@@ -62,6 +62,7 @@
     "query.h": "c",
     "conexion.h": "c",
     "server.h": "c",
-    "stdio.h": "c"
+    "stdio.h": "c",
+    "functional": "c"
   }
 }

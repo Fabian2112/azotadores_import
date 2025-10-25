@@ -19,26 +19,83 @@ static size_t calculate_total_blocks(size_t fs_size, size_t block_size) {
 
 storage_t* inicializar_storage(const char* config_path) {
 
-    // INICIALIZAR LOGGER PRIMERO
+    // Primero buscar el archivo de configuración en ubicaciones relativas
+    char* ubicaciones[] = {
+        (char*)config_path,           // Ruta original
+        "../storage.config",          // Un nivel arriba (desde bin/)
+        "../../storage/storage.config", // Desde raíz del proyecto  
+        "./storage.config",           // Directorio actual
+        "storage.config",             // Solo el nombre
+        NULL
+    };
+    
+    FILE* archivo_encontrado = NULL;
+    char* ruta_final = NULL;
+    
+    for (int i = 0; ubicaciones[i] != NULL; i++) {
+        archivo_encontrado = fopen(ubicaciones[i], "r");
+        if (archivo_encontrado != NULL) {
+            ruta_final = ubicaciones[i];
+            printf("Archivo de configuración encontrado en: %s\n", ruta_final);
+            fclose(archivo_encontrado);
+            break;
+        }
+    }
+    
+    if (ruta_final == NULL) {
+        fprintf(stderr, "Error: No se pudo encontrar storage.config en ninguna ubicación\n");
+        return NULL;
+    }
+
     logger = log_create("storage.log", "STORAGE", true, LOG_LEVEL_INFO);
-    if (!logger) return NULL;
+    if (!logger) {
+        fprintf(stderr, "Error al crear logger\n");
+        return NULL;
+    }
+
+    log_info(logger, "Inicializando storage con configuración: %s", ruta_final);
 
     storage_t* storage = malloc(sizeof(storage_t));
     if (!storage) {
+        log_error(logger, "Error al allocar storage");
         log_destroy(logger);
         return NULL;
     }
 
-    storage->storage_config = config_create((char*)config_path);
+    // Inicializar estructura con valores por defecto
+    memset(storage, 0, sizeof(storage_t));
+
+    storage->storage_config = config_create(ruta_final);
     if (!storage->storage_config) {
+        log_error(logger, "Error al cargar configuración desde: %s", ruta_final);
         free(storage);
         log_destroy(logger);
         return NULL;
     }
 
+    // DEBUG: Mostrar todas las propiedades cargadas
+    log_info(logger, "=== DEBUG: Propiedades cargadas ===");
+
+    // Obtener configuración con validación
+    char* propiedades[] = {
+        "PUNTO_MONTAJE", "FRESH_START", "RETARDO_OPERACION", 
+        "RETARDO_ACCESO_BLOQUE", "LOG_LEVEL"
+    };
+    
+    for (int i = 0; i < 5; i++) {
+        if (config_has_property(storage->storage_config, propiedades[i])) {
+            char* valor = config_get_string_value(storage->storage_config, propiedades[i]);
+            log_info(logger, "  %s = %s", propiedades[i], valor ? valor : "NULL");
+        } else {
+            log_error(logger, "  %s = NO ENCONTRADO", propiedades[i]);
+        }
+    }
+    log_info(logger, "=== FIN DEBUG ===");
+
     // Obtener configuración correcta
     char* root_path = config_get_string_value(storage->storage_config, "PUNTO_MONTAJE");
     if (!root_path) {
+        log_error(logger, "PUNTO_MONTAJE no encontrado en configuración");
         config_destroy(storage->storage_config);
         free(storage);
         log_destroy(logger);
@@ -46,23 +103,61 @@ storage_t* inicializar_storage(const char* config_path) {
     }
     
     strncpy(storage->root_path, root_path, MAX_PATH_LENGTH);
-    bool fresh_start = config_get_int_value(storage->storage_config, "FRESH_START");
+    storage->root_path[MAX_PATH_LENGTH - 1] = '\0'; // Asegurar terminación
+    
+    // Obtener FRESH_START de forma confiable
+    bool fresh_start = false;
+
+    if (config_has_property(storage->storage_config, "FRESH_START")) {
+        char* fresh_start_str = config_get_string_value(storage->storage_config, "FRESH_START");
+        log_info(logger, "FRESH_START string: '%s'", fresh_start_str);
+        
+        // Usar solo la comparación de string, NO config_get_int_value
+        if (fresh_start_str && strcasecmp(fresh_start_str, "TRUE") == 0) {
+            fresh_start = true;
+            log_info(logger, "FRESH_START interpretado como: TRUE");
+        } else {
+            fresh_start = false;
+            log_info(logger, "FRESH_START interpretado como: FALSE");
+        }
+    } else {
+        log_error(logger, "FRESH_START no encontrado en configuración");
+        config_destroy(storage->storage_config);
+        free(storage);
+        log_destroy(logger);
+        return NULL;
+    }
+
+    log_info(logger, "Configuración cargada - PUNTO_MONTAJE: %s, FRESH_START: %s", 
+             storage->root_path, fresh_start ? "TRUE" : "FALSE");
+
+
 
     // Inicializar mutex
-    pthread_mutex_init(&storage->mutex, NULL);
+    if (pthread_mutex_init(&storage->mutex, NULL) != 0) {
+        log_error(logger, "Error al inicializar mutex");
+        config_destroy(storage->storage_config);
+        free(storage);
+        log_destroy(logger);
+        return NULL;
+    }
 
     int result;
     if (fresh_start) {
+        log_info(logger, "Iniciando storage FRESH_START");
         result = initialize_fresh_storage(storage);
     } else {
+        log_info(logger, "Cargando storage existente");
         result = load_existing_storage(storage);
     }
 
     if (result != 0) {
+        log_error(logger, "Error al inicializar/cargar storage: %d", result);
         storage_destroy(storage);
         return NULL;
     }
 
+    log_info(logger, "Storage inicializado exitosamente");
     return storage;
 }
 
@@ -70,8 +165,20 @@ storage_t* inicializar_storage(const char* config_path) {
 int main(int argc, char* argv[]) {
     if (argc != 2) {
         fprintf(stderr, "Usage: %s <config_path>\n", argv[0]);
+        fprintf(stderr, "Ejemplo: ./storage storage.config\n");
+        fprintf(stderr, "Ejemplo: ./storage ../storage.config\n");
         return 1;
     }
+
+    printf("Iniciando Storage...\n");
+    printf("Archivo de configuración solicitado: %s\n", argv[1]);
+    
+    // Mostrar directorio actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+    }
+
 
     // Inicializar storage
     global_storage = inicializar_storage(argv[1]);
