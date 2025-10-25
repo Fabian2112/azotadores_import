@@ -2,7 +2,8 @@
 #define STORAGE_H
 
 #include <server.h>
-#include <conexiones.h>
+#include <conexion.h>
+#include "bitmap.h"
 
 #define BLOCK_FILENAME_FORMAT "block%04d.dat"
 #define METADATA_FILENAME "metadata.config"
@@ -15,6 +16,7 @@ typedef enum {
     COMMITED
 } file_status_t;
 
+extern t_log* logger;
 
 // Operaciones del Storage
 storage_t* inicializar_storage(const char* config_path);

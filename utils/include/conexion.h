@@ -33,11 +33,12 @@
 #include <libgen.h>  // Para dirname()
 
 #include <errno.h>          // errno
+#include <limits.h>
 
 // Constantes que podrían usar otros módulos
 #define OK 0
 #define ERROR -1
-#define MAX_PATH_LENGTH 1024
+#define MAX_PATH_LENGTH 4096
 
 #define PORT 4444
 #define MAX_CLIENTS 10
@@ -103,14 +104,15 @@ typedef struct {
 } bitmap_t;
 
 typedef struct {
-    bitmap_t* bitmap;
     t_config* superblock;
     t_config* blocks_hash_index;
     t_config* storage_config;
     char root_path[MAX_PATH_LENGTH];
     size_t block_size;
     size_t total_blocks;
+    size_t fs_size;
     pthread_mutex_t mutex;
+    void* bitmap;
 } storage_t;
 
 

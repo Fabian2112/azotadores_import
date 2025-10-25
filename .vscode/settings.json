@@ -61,6 +61,7 @@
     "cliente.h": "c",
     "query.h": "c",
     "conexion.h": "c",
-    "server.h": "c"
+    "server.h": "c",
+    "stdio.h": "c"
   }
 }
