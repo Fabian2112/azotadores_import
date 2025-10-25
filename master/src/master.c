@@ -19,10 +19,18 @@ bool sistema_activo = true;
 int main(int argc, char* argv[]) {
     saludar("master");
     
+    // DEBUG: Mostrar directorio actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+        fprintf(stderr, "Directorio actual: %s\n", cwd);
+    }
+
     // Validar argumentos
     if (argc != 2) {
         fprintf(stderr, "Uso: %s [archivo_config]\n", argv[0]);
         fprintf(stderr, "Ejemplo: ./bin/master master.config\n");
+        fprintf(stderr, "Ejemplo: ./bin/master ../master.config\n");
         return EXIT_FAILURE;
     }
     
@@ -34,7 +42,7 @@ int main(int argc, char* argv[]) {
     }
     
     // Inicializar logger
-    t_log* logger = log_create("master.log", "Master", true, 
+    logger = log_create("master.log", "Master", true, 
                         log_level_from_string(config_global->log_level));
     
     if (logger == NULL) {
@@ -47,6 +55,7 @@ int main(int argc, char* argv[]) {
     log_info(logger, "Puerto de escucha: %d", config_global->puerto_escucha);
     log_info(logger, "Algoritmo de planificación: %s", config_global->algoritmo_planificacion);
     log_info(logger, "Tiempo de aging: %d ms", config_global->tiempo_aging);
+    log_info(logger, "Nivel de log: %s", config_global->log_level);
     
     // Inicializar estructuras
     inicializar_estructuras_master();
@@ -79,12 +88,38 @@ int main(int argc, char* argv[]) {
 }
 
 t_config_master* cargar_configuracion_master(char* path_config) {
+    
+    // Primero intentar con la ruta tal cual
+    FILE* test_file = fopen(path_config, "r");
+    if (test_file != NULL) {
+        fclose(test_file);
+        printf("Archivo encontrado en: %s\n", path_config);
+    } else {
+        // Si no se encuentra, intentar en el directorio padre
+        char path_alternativo[1024];
+        snprintf(path_alternativo, sizeof(path_alternativo), "../%s", path_config);
+        
+        test_file = fopen(path_alternativo, "r");
+        if (test_file != NULL) {
+            fclose(test_file);
+            printf("Archivo encontrado en: %s\n", path_alternativo);
+            // Usar la ruta alternativa
+            path_config = path_alternativo;
+        } else {
+            fprintf(stderr, "Error: No se puede encontrar el archivo '%s'\n", path_config);
+            fprintf(stderr, "También se buscó en: %s\n", path_alternativo);
+            return NULL;
+        }
+    }
+    
     t_config* config = config_create(path_config);
     
     if (config == NULL) {
         fprintf(stderr, "Error: No se pudo abrir el archivo de configuración: %s\n", path_config);
         return NULL;
     }
+
+    printf("Archivo de configuración cargado exitosamente: %s\n", path_config);
     
     t_config_master* config_master = malloc(sizeof(t_config_master));
     
@@ -96,6 +131,8 @@ t_config_master* cargar_configuracion_master(char* path_config) {
         return NULL;
     }
     config_master->puerto_escucha = config_get_int_value(config, "PUERTO_ESCUCHA");
+
+    printf("PUERTO_ESCUCHA: %d\n", config_master->puerto_escucha);
     
     // Validar y cargar ALGORITMO_PLANIFICACION
     if (!config_has_property(config, "ALGORITMO_PLANIFICACION")) {
@@ -115,6 +152,8 @@ t_config_master* cargar_configuracion_master(char* path_config) {
         return NULL;
     }
     config_master->tiempo_aging = config_get_int_value(config, "TIEMPO_AGING");
+
+    printf("TIEMPO_AGING: %d ms\n", config_master->tiempo_aging);
     
     // Validar y cargar LOG_LEVEL
     if (!config_has_property(config, "LOG_LEVEL")) {
@@ -125,6 +164,8 @@ t_config_master* cargar_configuracion_master(char* path_config) {
         return NULL;
     }
     config_master->log_level = strdup(config_get_string_value(config, "LOG_LEVEL"));
+
+    printf("LOG_LEVEL: %s\n", config_master->log_level);
     
     config_destroy(config);
     return config_master;
