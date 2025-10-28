@@ -12,10 +12,18 @@ int main(int argc, char* argv[]) {
     if (argc != 4) {
         fprintf(stderr, "Uso: %s [archivo_config] [archivo_query] [prioridad]\n", argv[0]);
         fprintf(stderr, "Ejemplo: ./bin/query query.config query_ejemplo 5\n");
+        fprintf(stderr, "Ejemplo: ./bin/query ../query.config ../queries/query_ejemplo.txt 5\n");
         return EXIT_FAILURE;
     }
     
-    // Cargar configuración
+    // Mostrar directorio actual para debug
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+    }
+
+
+    // Cargar configuración con búsqueda relativa
     config_global = cargar_configuracion(argv[1]);
     if (config_global == NULL) {
         fprintf(stderr, "Error al cargar la configuración\n");
@@ -67,43 +75,88 @@ int main(int argc, char* argv[]) {
 }
 
 t_config_query* cargar_configuracion(char* path_config) {
-    t_config* config = config_create(path_config);
+    
+        // Buscar archivo de configuración en ubicaciones relativas
+    char* ubicaciones[] = {
+        path_config,                    // Ruta original
+        "../query.config",              // Un nivel arriba (desde bin/)
+        "../../query/query.config",     // Desde raíz del proyecto
+        "./query.config",               // Directorio actual
+        "query.config",                 // Solo el nombre
+        NULL
+    };
+    
+    FILE* archivo_encontrado = NULL;
+    char* ruta_final = NULL;
+    
+    for (int i = 0; ubicaciones[i] != NULL; i++) {
+        archivo_encontrado = fopen(ubicaciones[i], "r");
+        if (archivo_encontrado != NULL) {
+            ruta_final = ubicaciones[i];
+            printf("Archivo de configuración encontrado en: %s\n", ruta_final);
+            fclose(archivo_encontrado);
+            break;
+        }
+    }
+    
+    if (ruta_final == NULL) {
+        fprintf(stderr, "Error: No se pudo encontrar query.config en ninguna ubicación\n");
+        return NULL;
+    }
+    
+    
+    
+    
+    t_config* config = config_create(ruta_final);
     
     if (config == NULL) {
-        fprintf(stderr, "Error: No se pudo abrir el archivo de configuración: %s\n", path_config);
+        fprintf(stderr, "Error: No se pudo abrir el archivo de configuración: %s\n", ruta_final);
         return NULL;
     }
     
     t_config_query* config_query = malloc(sizeof(t_config_query));
-    
-    // Validar y cargar IP_MASTER
-    if (!config_has_property(config, "IP_MASTER")) {
-        fprintf(stderr, "Error: Falta la propiedad IP_MASTER en el archivo de configuración\n");
-        free(config_query);
+    if (config_query == NULL) {
+        fprintf(stderr, "Error: malloc falló\n");
         config_destroy(config);
         return NULL;
     }
+    
+        // Inicializar a valores por defecto
+    config_query->ip_master = NULL;
+    config_query->puerto_master = 0;
+    config_query->log_level = NULL;
+    
+    // Validar propiedades requeridas
+    char* propiedades[] = {
+        "IP_MASTER", "PUERTO_MASTER", "LOG_LEVEL"
+    };
+    
+    for (int i = 0; i < 3; i++) {
+        if (!config_has_property(config, propiedades[i])) {
+            fprintf(stderr, "Error: Falta la propiedad %s en el archivo de configuración\n", propiedades[i]);
+            free(config_query);
+            config_destroy(config);
+            return NULL;
+        }
+    }
+    
+    // Cargar propiedades
     config_query->ip_master = strdup(config_get_string_value(config, "IP_MASTER"));
-    
-    // Validar y cargar PUERTO_MASTER
-    if (!config_has_property(config, "PUERTO_MASTER")) {
-        fprintf(stderr, "Error: Falta la propiedad PUERTO_MASTER en el archivo de configuración\n");
-        free(config_query->ip_master);
-        free(config_query);
-        config_destroy(config);
-        return NULL;
-    }
     config_query->puerto_master = config_get_int_value(config, "PUERTO_MASTER");
+    config_query->log_level = strdup(config_get_string_value(config, "LOG_LEVEL"));
     
-    // Validar y cargar LOG_LEVEL
-    if (!config_has_property(config, "LOG_LEVEL")) {
-        fprintf(stderr, "Error: Falta la propiedad LOG_LEVEL en el archivo de configuración\n");
-        free(config_query->ip_master);
-        free(config_query);
+    // Verificar que se asignaron correctamente
+    if (config_query->ip_master == NULL || config_query->log_level == NULL) {
+        fprintf(stderr, "Error: strdup falló\n");
+        destruir_config_query(config_query);
         config_destroy(config);
         return NULL;
     }
-    config_query->log_level = strdup(config_get_string_value(config, "LOG_LEVEL"));
+    
+    printf("Configuración cargada:\n");
+    printf("  IP_MASTER: %s\n", config_query->ip_master);
+    printf("  PUERTO_MASTER: %d\n", config_query->puerto_master);
+    printf("  LOG_LEVEL: %s\n", config_query->log_level);
     
     config_destroy(config);
     return config_query;
