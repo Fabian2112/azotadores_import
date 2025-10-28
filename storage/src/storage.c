@@ -11,6 +11,9 @@ int main(int argc, char* argv[]) {
 
 t_log* logger = NULL;
 static storage_t* global_storage = NULL;
+t_list* lista_workers_storage = NULL;
+pthread_mutex_t mutex_workers_storage;
+int contador_worker_id_storage = 0;
 
 // Calcular total_blocks basado en FS_SIZE y BLOCK_SIZE
 static size_t calculate_total_blocks(size_t fs_size, size_t block_size) {
@@ -179,26 +182,167 @@ int main(int argc, char* argv[]) {
         printf("Directorio actual: %s\n", cwd);
     }
 
+    // Inicializar lista de workers para storage
+    lista_workers_storage = list_create();
+    pthread_mutex_init(&mutex_workers_storage, NULL);
 
     // Inicializar storage
     global_storage = inicializar_storage(argv[1]);
     if (!global_storage) {
         fprintf(stderr, "Fallo para inicializar storage\n");
+        list_destroy(lista_workers_storage);
+        pthread_mutex_destroy(&mutex_workers_storage);
         return 1;
     }
 
     printf("Storage INICIALIZADO\n");
     printf("Root path: %s\n", global_storage->root_path);
-    printf("Server iniciado, esperando conexiones...\n");
+    
+    // Iniciar servidor con mensaje específico
+    log_info(logger, "=== Servidor Storage iniciado ===");
+    log_info(logger, "Esperando conexiones de Workers...");
+    printf("Server iniciado, esperando conexiones de Workers...\n");
+
+    // Iniciar servidor
+    iniciar_servidor_storage();
 
     // Mantener el proceso principal activo
     while (1) {
         sleep(1);
     }
 
+    // Limpiar recursos
+    list_destroy_and_destroy_elements(lista_workers_storage, free);
+    pthread_mutex_destroy(&mutex_workers_storage);
     storage_destroy(global_storage);
     return 0;
 }
+
+
+void iniciar_servidor_storage() {
+    // Obtener puerto de escucha desde configuración
+    int puerto_escucha = config_get_int_value(global_storage->storage_config, "PUERTO_ESCUCHA");
+    
+    int socket_servidor = iniciar_servidor(logger, puerto_escucha);
+    
+    if (socket_servidor == -1) {
+        log_error(logger, "Error al iniciar el servidor Storage");
+        return;
+    }
+    
+    log_info(logger, "Servidor Storage iniciado en puerto %d", puerto_escucha);
+    log_info(logger, "Esperando conexiones de Workers...");
+    
+    while (1) {
+        int socket_cliente = esperar_cliente(logger, socket_servidor);
+        
+        if (socket_cliente == -1) {
+            log_error(logger, "Error al aceptar cliente");
+            continue;
+        }
+        
+        // Recibir handshake para identificar tipo de módulo
+        op_code cod_op;
+        ssize_t bytes = recv(socket_cliente, &cod_op, sizeof(op_code), MSG_WAITALL);
+        
+        if (bytes <= 0) {
+            log_warning(logger, "Cliente se desconectó antes del handshake");
+            close(socket_cliente);
+            continue;
+        }
+        
+        // Solo aceptar Workers
+        if (cod_op == WORKER) {
+            // Obtener información del cliente
+            struct sockaddr_in cliente_addr;
+            socklen_t addr_len = sizeof(cliente_addr);
+            char cliente_ip[INET_ADDRSTRLEN];
+            
+            if (getpeername(socket_cliente, (struct sockaddr*)&cliente_addr, &addr_len) == 0) {
+                inet_ntop(AF_INET, &cliente_addr.sin_addr, cliente_ip, INET_ADDRSTRLEN);
+            } else {
+                strcpy(cliente_ip, "IP desconocida");
+            }
+            
+            log_info(logger, "## Se conecta un Worker desde %s - Socket: %d", 
+                     cliente_ip, socket_cliente);
+            
+            // Crear y agregar worker
+            pthread_mutex_lock(&mutex_workers_storage);
+            
+            t_worker_storage* worker = malloc(sizeof(t_worker_storage));
+            worker->worker_id = contador_worker_id_storage++;
+            worker->socket_worker = socket_cliente;
+            worker->conectado = true;
+            
+            list_add(lista_workers_storage, worker);
+            int cantidad_workers = list_size(lista_workers_storage);
+            
+            pthread_mutex_unlock(&mutex_workers_storage);
+            
+            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d",
+                     worker->worker_id, cantidad_workers);
+            
+            printf("Worker %d conectado desde %s - Total Workers: %d\n", 
+                   worker->worker_id, cliente_ip, cantidad_workers);
+            
+            // Crear hilo para atender al worker
+            pthread_t hilo_worker;
+            pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);
+            pthread_detach(hilo_worker);
+            
+        } else {
+            log_warning(logger, "Tipo de módulo no reconocido (%d) - Cerrando conexión", cod_op);
+            close(socket_cliente);
+        }
+    }
+    
+    close(socket_servidor);
+}
+
+
+void* atender_worker_storage(void* args) {
+    t_worker_storage* worker = (t_worker_storage*)args;
+    
+    log_info(logger, "Iniciando atención al Worker %d", worker->worker_id);
+    
+    // Aca se procesarian las operaciones del worker
+    // Por ahora solo mantiene la conexión y monitorea
+    
+    bool conexion_activa = true;
+    char buffer[1];
+    
+    while (conexion_activa && worker->conectado) {
+        // Verificar si la conexión sigue activa
+        ssize_t bytes = recv(worker->socket_worker, buffer, 1, MSG_PEEK);
+        
+        if (bytes <= 0) {
+            conexion_activa = false;
+        } else {
+            usleep(100000); // 100ms
+        }
+    }
+    
+    // Worker desconectado
+    pthread_mutex_lock(&mutex_workers_storage);
+    worker->conectado = false;
+    list_remove_element(lista_workers_storage, worker);
+    int cantidad_workers = list_size(lista_workers_storage);
+    pthread_mutex_unlock(&mutex_workers_storage);
+    
+    log_info(logger, "## Worker desconectado | Worker ID: %d | Workers restantes: %d",
+             worker->worker_id, cantidad_workers);
+    
+    printf("Worker %d desconectado - Workers restantes: %d\n", 
+           worker->worker_id, cantidad_workers);
+    
+    close(worker->socket_worker);
+    free(worker);
+    
+    return NULL;
+}
+
+
 
 
 int initialize_fresh_storage(storage_t* storage) {

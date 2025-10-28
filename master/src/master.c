@@ -252,17 +252,20 @@ void iniciar_servidor_master(void) {
         args->socket_cliente = socket_cliente;
         
         pthread_t hilo_cliente;
+        const char* nombre_modulo = "Desconocido";
         
         switch (cod_op) {
             case QUERY_CONTROL:
-                log_debug(logger, "Conexión de Query Control detectada");
+                nombre_modulo = "Query Control";
+                log_info(logger, "## Se conecta el Query Control - Socket: %d", socket_cliente);
                 args->tipo_modulo = MASTER;  // Identificador genérico
                 pthread_create(&hilo_cliente, NULL, atender_query_control, args);
                 pthread_detach(hilo_cliente);
                 break;
                 
             case WORKER:
-                log_debug(logger, "Conexión de Worker detectada");
+                nombre_modulo = "Worker";
+                log_info(logger, "## Se conecta un Worker - Socket: %d", socket_cliente);
                 args->tipo_modulo = WORKER;
                 pthread_create(&hilo_cliente, NULL, atender_worker, args);
                 pthread_detach(hilo_cliente);
@@ -273,6 +276,16 @@ void iniciar_servidor_master(void) {
                 close(socket_cliente);
                 free(args);
                 break;
+        }
+
+        // Log adicional mostrando cantidad actual de módulos conectados
+        if (cod_op == QUERY_CONTROL || cod_op == WORKER) {
+            pthread_mutex_lock(&mutex_workers);
+            int cantidad_workers = list_size(lista_workers);
+            pthread_mutex_unlock(&mutex_workers);
+            
+            log_info(logger, "## %s conectado - Cantidad de Workers: %d", 
+                     nombre_modulo, cantidad_workers);
         }
     }
     
@@ -913,22 +926,34 @@ void enviar_finalizacion_a_query_control(int socket_qc, const char* motivo) {
 // ==================== LOGGING ====================
 
 void logging_conexion_query_control(t_query* query) {
-    log_info(logger, "Nueva conexión - Query Control | Query ID: %d | Prioridad: %d | Path: %s",
-             query->query_id, query->prioridad, query->path_query);
+    pthread_mutex_lock(&mutex_workers);
+    int cantidad_workers = list_size(lista_workers);
+    pthread_mutex_unlock(&mutex_workers);
+    
+    log_info(logger, "## Query Control conectado | Query ID: %d | Prioridad: %d | Path: %s | Workers disponibles: %d",
+             query->query_id, query->prioridad, query->path_query, cantidad_workers);
 }
 
 void logging_conexion_worker(t_worker* worker) {
-    log_info(logger, "Nueva conexión - Worker | Worker ID: %d",
-             worker->worker_id);
+    pthread_mutex_lock(&mutex_workers);
+    int cantidad_workers = list_size(lista_workers);
+    pthread_mutex_unlock(&mutex_workers);
+    
+    log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d",
+             worker->worker_id, cantidad_workers);
 }
 
 void logging_desconexion_worker(t_worker* worker, int query_id) {
+    pthread_mutex_lock(&mutex_workers);
+    int cantidad_workers = list_size(lista_workers);
+    pthread_mutex_unlock(&mutex_workers);
+    
     if (query_id != -1) {
-        log_warning(logger, "Desconexión - Worker %d | Query en ejecución: %d",
-                   worker->worker_id, query_id);
+        log_warning(logger, "## Worker desconectado | Worker ID: %d | Query en ejecución: %d | Workers restantes: %d",
+                   worker->worker_id, query_id, cantidad_workers);
     } else {
-        log_info(logger, "Desconexión - Worker %d",
-                worker->worker_id);
+        log_info(logger, "## Worker desconectado | Worker ID: %d | Workers restantes: %d",
+                worker->worker_id, cantidad_workers);
     }
 }
 

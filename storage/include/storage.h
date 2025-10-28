@@ -16,11 +16,20 @@ typedef enum {
     COMMITED
 } file_status_t;
 
+// Estructura para worker en storage
+typedef struct {
+    int worker_id;
+    int socket_worker;
+    bool conectado;
+} t_worker_storage;
+
 extern t_log* logger;
 
 // Operaciones del Storage
 storage_t* inicializar_storage(const char* config_path);
 void storage_destroy(storage_t* storage);
+void iniciar_servidor_storage();
+void* atender_worker_storage(void* args);
 
 int storage_create_file(storage_t* storage, const char* filename, const char* tag);
 int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size);

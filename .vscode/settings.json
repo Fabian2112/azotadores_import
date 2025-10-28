@@ -63,6 +63,7 @@
     "conexion.h": "c",
     "server.h": "c",
     "stdio.h": "c",
-    "functional": "c"
+    "functional": "c",
+    "storage.h": "c"
   }
 }

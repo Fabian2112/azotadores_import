@@ -34,6 +34,8 @@
 
 #include <errno.h>          // errno
 #include <limits.h>
+#include <arpa/inet.h>
+
 
 // Constantes que podrían usar otros módulos
 #define OK 0
