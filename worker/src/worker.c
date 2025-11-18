@@ -16,13 +16,19 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     iniciar_logger_worker();
     config = iniciar_config(config_path);
     
-    //codigo para testear worker sin otros modulos
-    const char* mode = config_get_string_value(config, "MODE");
-    IS_MOCK = (mode && strcmp(mode, "MOCK") == 0);
-    //
+    // Verificar si existe MODE en la configuración (no asumir que siempre existe)
+    if (config_has_property(config, "MODE")) {
+        const char* mode = config_get_string_value(config, "MODE");
+        IS_MOCK = (mode && strcmp(mode, "MOCK") == 0);
+        if (IS_MOCK) {
+            log_info(logger, "Modo MOCK activado - Conexiones reales deshabilitadas");
+        }
+    } else {
+        IS_MOCK = false; // Por defecto, modo real
+        log_info(logger, "Modo REAL activado - Conectando a módulos reales");
+    }
 
     WORKER_ID = strdup(worker_id);
-
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
 }
 

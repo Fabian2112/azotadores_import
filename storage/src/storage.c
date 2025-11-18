@@ -290,8 +290,45 @@ void iniciar_servidor_storage() {
             pthread_t hilo_worker;
             pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);
             pthread_detach(hilo_worker);
-            
-        } else {
+                    
+        }
+        
+        else if (cod_op == GET_BLOCK_SIZE) {
+        // También es un Worker pidiendo block size
+        log_info(logger, "Worker conectado (vía GET_BLOCK_SIZE) - Socket: %d", socket_cliente);
+        
+        // Crear y agregar worker
+        pthread_mutex_lock(&mutex_workers_storage);
+        
+        t_worker_storage* worker = malloc(sizeof(t_worker_storage));
+        worker->worker_id = contador_worker_id_storage++;
+        worker->socket_worker = socket_cliente;
+        worker->conectado = true;
+        
+        list_add(lista_workers_storage, worker);
+        int cantidad_workers = list_size(lista_workers_storage);
+        
+        pthread_mutex_unlock(&mutex_workers_storage);
+        
+        log_info(logger, "Worker conectado | Worker ID: %d | Total Workers: %d",
+                worker->worker_id, cantidad_workers);
+        
+        // Enviar BLOCK_SIZE al Worker
+        size_t block_size = 4096; // O obtener de la configuración
+        // 1. Primero enviar código de operación BLOCK_SIZE
+        op_code codigo_respuesta = BLOCK_SIZE;  // Asegurar que BLOCK_SIZE = 101
+        send(socket_cliente, &codigo_respuesta, sizeof(op_code), 0);
+
+        // 2. Luego enviar el tamaño del bloque
+        send(socket_cliente, &block_size, sizeof(block_size), 0);
+        
+        // Crear hilo para atender al worker
+        pthread_t hilo_worker;
+        pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);
+        pthread_detach(hilo_worker);
+        }
+        
+        else {
             log_warning(logger, "Tipo de módulo no reconocido (%d) - Cerrando conexión", cod_op);
             close(socket_cliente);
         }
