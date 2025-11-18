@@ -189,17 +189,31 @@ void enviar_solicitud_query(t_query_info* query_info) {
         log_error(logger, "Error al crear paquete para enviar query");
         return;
     }
+
+    log_info(logger, "Paquete creado - Código OP: %d", QUERY_CONTROL);
     
+
+    int tam_nombre = strlen(query_info->archivo_query) + 1; // +1 para '\0'
+    log_info(logger, "Agregando nombre de archivo: '%s' (tamaño real: %ld, con null terminator: %d)", 
+             query_info->archivo_query, 
+             strlen(query_info->archivo_query),
+             tam_nombre);
+
+
     // Agregar nombre del archivo de query
-    agregar_a_paquete(paquete, query_info->archivo_query, 
-                     strlen(query_info->archivo_query) + 1);
+    agregar_a_paquete(paquete, query_info->archivo_query, tam_nombre);
     
     // Agregar prioridad
+    log_info(logger, "Agregando prioridad: %d", query_info->prioridad);
     agregar_a_paquete(paquete, &(query_info->prioridad), sizeof(int));
     
     // Enviar paquete
+    log_info(logger, "Enviando paquete al Master...");
     enviar_paquete(paquete, query_info->socket_master);
     
+    log_info(logger, "Paquete enviado exitosamente - Tamaño total: %d bytes", 
+             paquete->buffer->size);
+
     // Liberar paquete
     free(paquete->buffer->stream);
     free(paquete->buffer);

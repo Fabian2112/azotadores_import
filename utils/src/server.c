@@ -295,53 +295,53 @@ t_list* recibir_paquete(t_log* logger, int socket_cliente) {
         return NULL;
     }
     
-    size_t size;
+    int size;
 
-    // Recibir el tamaño del buffer
-    ssize_t bytes_recibidos = recv(socket_cliente, &size, sizeof(size_t), MSG_WAITALL);
-    if (bytes_recibidos != sizeof(size_t)) {
-        if (logger) log_error(logger, "Error al recibir tamaño del buffer. Recibidos: %zd, esperados: %zu", bytes_recibidos, sizeof(size_t));
+    // Recibir el tamaño del buffer (se envía como int en crear_paquete/enviar_paquete)
+    ssize_t bytes_recibidos = recv(socket_cliente, &size, sizeof(int), MSG_WAITALL);
+    if (bytes_recibidos != sizeof(int)) {
+        if (logger) log_error(logger, "Error al recibir tamaño del buffer. Recibidos: %zd, esperados: %zu", bytes_recibidos, sizeof(int));
         return NULL;
     }
-    
-    if (logger) log_info(logger, "Tamaño de buffer recibido: %ld bytes", size);
-    
+
+    if (logger) log_info(logger, "Tamaño de buffer recibido: %d bytes", size);
+
     // Validar que el tamaño sea razonable
     if (size <= 0) {
-        if (logger) log_warning(logger, "Paquete vacío recibido (size = %ld)", size);
+        if (logger) log_warning(logger, "Paquete vacío recibido (size = %d)", size);
         return list_create();
     }
-    
+
     // Validar tamaño máximo (10MB)
     if (size > 10 * 1024 * 1024) {
-        if (logger) log_error(logger, "Tamaño de buffer excesivamente grande: %ld bytes", size);
+        if (logger) log_error(logger, "Tamaño de buffer excesivamente grande: %d bytes", size);
         return NULL;
     }
-    
+
     // Recibir el contenido del buffer
     void* buffer = malloc(size);
     if (buffer == NULL) {
-        if (logger) log_error(logger, "Error: no se pudo allocar memoria para el buffer de %ld bytes", size);
+        if (logger) log_error(logger, "Error: no se pudo allocar memoria para el buffer de %d bytes", size);
         return NULL;
     }
-    
+
     bytes_recibidos = recv(socket_cliente, buffer, size, MSG_WAITALL);
     if (bytes_recibidos != (ssize_t)size) {
-        if (logger) log_error(logger, "Error al recibir contenido del buffer. Recibidos: %zd, esperados: %ld", bytes_recibidos, size);
+        if (logger) log_error(logger, "Error al recibir contenido del buffer. Recibidos: %zd, esperados: %d", bytes_recibidos, size);
         free(buffer);
         return NULL;
     }
-    
-    if (logger) log_info(logger, "Buffer recibido correctamente (%ld bytes)", size);
+
+    if (logger) log_info(logger, "Buffer recibido correctamente (%d bytes)", size);
     
     // Deserializar el buffer en una lista
     t_list* valores = list_create();
     size_t desplazamiento = 0;
     
-    while (desplazamiento < size) {
+    while (desplazamiento < (size_t)size) {
         // Verificar que hay espacio suficiente para el tamaño del elemento
-        if (desplazamiento + sizeof(int) > size) {
-            if (logger) log_error(logger, "Error: buffer corrupto al leer tamaño del elemento en desplazamiento %ld", desplazamiento);
+        if (desplazamiento + sizeof(int) > (size_t)size) {
+            if (logger) log_error(logger, "Error: buffer corrupto al leer tamaño del elemento en desplazamiento %zu", desplazamiento);
             list_destroy_and_destroy_elements(valores, free);
             free(buffer);
             return NULL;
@@ -362,9 +362,9 @@ t_list* recibir_paquete(t_log* logger, int socket_cliente) {
             return NULL;
         }
         
-        if (desplazamiento + (size_t)tamanio_elemento > size) {
-            if (logger) log_error(logger, "Error: tamaño de elemento excede el buffer. Elemento: %d, Disponible: %ld", 
-                                 tamanio_elemento, size - desplazamiento);
+        if (desplazamiento + (size_t)tamanio_elemento > (size_t)size) {
+            if (logger) log_error(logger, "Error: tamaño de elemento excede el buffer. Elemento: %d, Disponible: %zu", 
+                                 tamanio_elemento, (size_t)size - desplazamiento);
             list_destroy_and_destroy_elements(valores, free);
             free(buffer);
             return NULL;
@@ -391,7 +391,7 @@ t_list* recibir_paquete(t_log* logger, int socket_cliente) {
     free(buffer);
     
     if (logger) {
-        log_info(logger, "Paquete deserializado exitosamente - %d elementos, tamaño total: %ld bytes", 
+        log_info(logger, "Paquete deserializado exitosamente - %d elementos, tamaño total: %d bytes", 
                 list_size(valores), size);
     }
     

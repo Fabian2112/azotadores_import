@@ -169,7 +169,7 @@ typedef enum
     WORKER,
     STORAGE,
     QUERY,
-    QUERY_CONTROL,
+    QUERY_CONTROL=13,
     READ,
     DUMP_MEMORY,    
     EXIT,

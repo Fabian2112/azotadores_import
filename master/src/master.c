@@ -307,6 +307,8 @@ void* atender_query_control(void* args) {
     
     char* path_query = NULL;
     int prioridad = 0;
+
+    log_info(logger, "=== INICIANDO ATENCIÓN QUERY CONTROL ===");
     
     // Recibir solicitud de Query Control
     recibir_solicitud_query_control(socket_qc, &path_query, &prioridad);
@@ -332,6 +334,8 @@ void* atender_query_control(void* args) {
         return NULL;
     }
     
+    log_info(logger, "Query creada - ID: %d", nueva_query->query_id);
+
     // Log de conexión
     logging_conexion_query_control(nueva_query);
     
@@ -343,6 +347,8 @@ void* atender_query_control(void* args) {
     // PLANIFICAR INMEDIATAMENTE
     log_info(logger, "Iniciando planificación para Query %d", nueva_query->query_id);
     planificar_siguiente_query();
+
+    log_info(logger, "=== FIN ATENCIÓN QUERY CONTROL ===");
     
     // Esperar desconexión del Query Control
     char buffer[1];
@@ -940,34 +946,59 @@ void procesar_error_worker(t_worker* worker) {
 // ==================== COMUNICACIÓN ====================
 
 void recibir_solicitud_query_control(int socket_qc, char** path_query, int* prioridad) {
-    // Recibir tamaño del path
-    uint32_t tam_path;
-    ssize_t bytes = recv(socket_qc, &tam_path, sizeof(uint32_t), MSG_WAITALL);
-    
-    if (bytes <= 0) {
-        *path_query = NULL;
-        return;
+    log_info(logger, "Recibiendo solicitud de Query Control...");
+    /*
+    //debug
+    log_info(logger, "Path recibido (raw bytes):");
+    for (uint32_t i = 0; i < tam_path; i++) {
+        char c = (*path_query)[i];
+        if (c == '\0') {
+            log_info(logger, "  [%d]: '\\0' (null terminator)", i);
+        } else if (c >= 32 && c <= 126) {
+            log_info(logger, "  [%d]: '%c' (0x%02x)", i, c, (unsigned char)c);
+        } else {
+            log_info(logger, "  [%d]: 0x%02x (non-printable)", i, (unsigned char)c);
+        }
     }
-    
-    // Recibir path
-    *path_query = malloc(tam_path + 1);
-    bytes = recv(socket_qc, *path_query, tam_path, MSG_WAITALL);
-    
-    if (bytes <= 0) {
-        free(*path_query);
-        *path_query = NULL;
-        return;
-    }
-    
-    (*path_query)[tam_path] = '\0';
-    
+
     // Recibir prioridad
-    bytes = recv(socket_qc, prioridad, sizeof(int), MSG_WAITALL);
-    
-    if (bytes <= 0) {
-        free(*path_query);
+    int prioridad_network;
+    */
+
+    // El cliente envía un paquete serializado (código de operación ya leído).
+    // Usar la función `recibir_paquete` para deserializar correctamente.
+    t_list* elementos = recibir_paquete(logger, socket_qc);
+    if (elementos == NULL) {
+        log_error(logger, "Error al recibir paquete de Query Control");
         *path_query = NULL;
+        return;
     }
+
+    if (list_size(elementos) < 2) {
+        log_error(logger, "Paquete inválido: se esperaban al menos 2 elementos (path, prioridad)");
+        list_destroy_and_destroy_elements(elementos, free);
+        *path_query = NULL;
+        return;
+    }
+
+    // El primer elemento es el path (incluye \0 si fue enviado así)
+    char* elemento_path = (char*)list_get(elementos, 0);
+    // Asegurarse de copiarlo para que el caller pueda liberar
+    *path_query = strdup(elemento_path);
+
+    // El segundo elemento es la prioridad (bytes de un int)
+    void* elemento_prio = list_get(elementos, 1);
+    if (elemento_prio != NULL) {
+        memcpy(prioridad, elemento_prio, sizeof(int));
+    } else {
+        *prioridad = 0;
+    }
+
+    log_info(logger, "Path recibido como string: '%s'", *path_query);
+    log_info(logger, "Prioridad recibida: %d", *prioridad);
+
+    // Liberar elementos recibidos
+    list_destroy_and_destroy_elements(elementos, free);
 }
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
