@@ -30,7 +30,7 @@ void memory_destroy(void) {
 
     // Liberar tablas y páginas
     for (int i = 0; i < list_size(memoria->tablas); i++) {
-        t_tabla_paginas* tabla = list_get(memoria->tablas, i);
+        t_tabla_paginas_interna* tabla = list_get(memoria->tablas, i);
         for (int j = 0; j < list_size(tabla->paginas); j++) {
             t_pagina* p = list_get(tabla->paginas, j);
             free(p->file_tag);
@@ -53,16 +53,16 @@ void memory_destroy(void) {
 }
 
 // FUNCIONES DE TABLAS Y PÁGINAS
-t_tabla_paginas* memory_get_tabla(const char* file_tag) {
+t_tabla_paginas_interna* memory_get_tabla(const char* file_tag) {
     // Busco existente
     for (int i = 0; i < list_size(memoria->tablas); i++) {
-        t_tabla_paginas* t = list_get(memoria->tablas, i);
+        t_tabla_paginas_interna* t = list_get(memoria->tablas, i);
         if (strcmp(t->file_tag, file_tag) == 0) 
             return t;
     }
 
     // Si no existe, creo una nueva
-    t_tabla_paginas* nueva = malloc(sizeof(t_tabla_paginas));
+    t_tabla_paginas_interna* nueva = malloc(sizeof(t_tabla_paginas_interna));
     nueva->file_tag = strdup(file_tag);
     nueva->paginas = list_create();
     list_add(memoria->tablas, nueva);
@@ -70,7 +70,7 @@ t_tabla_paginas* memory_get_tabla(const char* file_tag) {
 }
 
 t_pagina* memory_buscar_pagina(const char* file_tag, uint32_t nro_pagina) {
-    t_tabla_paginas* tabla = memory_get_tabla(file_tag);
+    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
     for (int i = 0; i < list_size(tabla->paginas); i++) {
         t_pagina* p = list_get(tabla->paginas, i);
         if (p->nro_pagina == nro_pagina) 
@@ -124,4 +124,40 @@ uint64_t memory_timestamp(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
     return (uint64_t)tv.tv_sec * 1000u + (uint64_t)tv.tv_usec / 1000u;
+}
+
+void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* buffer) {
+    if (!memoria || list_is_empty(memoria->marcos_libres)) {
+        log_error(logger, "No hay marcos libres para cargar página %s:%u", file_tag, nro_pagina);
+        return;
+    }
+    
+    // Obtener un marco libre
+    uint32_t marco = (uint32_t)(intptr_t)list_remove(memoria->marcos_libres, 0);
+    
+    // Crear nueva página
+    t_pagina* pagina = malloc(sizeof(t_pagina));
+    pagina->file_tag = strdup(file_tag);
+    pagina->nro_pagina = nro_pagina;
+    pagina->presente = true;
+    pagina->modificada = false;
+    pagina->usada = true;
+    pagina->marco = marco;
+    pagina->last_used = memory_timestamp();
+    
+    // Agregar a la tabla correspondiente
+    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
+    list_add(tabla->paginas, pagina);
+    
+    // Copiar datos del buffer al marco
+    void* ptr_marco = memory_get_marco_ptr(marco);
+    if (buffer && buffer->stream && buffer->size > 0) {
+        size_t copy_size = (buffer->size < memoria->tam_pagina) ? buffer->size : memoria->tam_pagina;
+        memcpy(ptr_marco, buffer->stream, copy_size);
+    } else {
+        // Limpiar el marco si no hay datos
+        memset(ptr_marco, 0, memoria->tam_pagina);
+    }
+    
+    log_info(logger, "Página %s:%u cargada en marco %u", file_tag, nro_pagina, marco);
 }

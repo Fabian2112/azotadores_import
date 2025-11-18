@@ -4,11 +4,23 @@
 int main(int argc, char* argv[]) {
     if (argc < 3) {
         fprintf(stderr, "Uso: %s <config_path> <WORKER_ID>\n", argv[0]);
+        fprintf(stderr, "Ejemplo: ./worker worker.config 1\n");
+        fprintf(stderr, "Ejemplo: ./worker ../worker.config 2\n");
         return EXIT_FAILURE;
     }
 
     char* cfg = argv[1];
     char* id  = argv[2];
+
+    printf("Iniciando Worker %s...\n", id);
+    printf("Archivo de configuración solicitado: %s\n", cfg);
+    
+    // Mostrar directorio actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+    }
+
 
     saludar("worker");
 

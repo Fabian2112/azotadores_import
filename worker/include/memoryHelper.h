@@ -19,7 +19,7 @@ typedef struct {
 typedef struct {
     char* file_tag;
     t_list* paginas;
-} t_tabla_paginas;
+} t_tabla_paginas_interna;
 
 typedef struct {
     void* base_memoria;
@@ -38,9 +38,9 @@ void memory_init(uint32_t tam_memoria, uint32_t tam_pagina, uint32_t retardo, co
 void memory_destroy(void);
 
 // FUNCIONES DE MANEJO DE TABLAS Y PÁGINAS
-t_tabla_paginas* memory_get_tabla(const char* file_tag);
+t_tabla_paginas_interna* memory_get_tabla(const char* file_tag);
 t_pagina* memory_buscar_pagina(const char* file_tag, uint32_t nro_pagina);
-t_pagina* memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, void* contenido);
+void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* buffer);
 
 // FUNCIONES DE ACCESO A MEMORIA
 void* memory_leer(const char* file_tag, uint32_t nro_pagina);

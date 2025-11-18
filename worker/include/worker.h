@@ -3,7 +3,21 @@
 
 #include <conexion.h>
 #include <cliente.h>
+#include <server.h>
 
+// Códigos de operación
+#define GET_BLOCK_SIZE 100
+#define BLOCK_SIZE 101
+#define HANDSHAKE_WORKER 102
+#define CONFIRMATION 103
+#define ASSIGN_QUERY 104
+
+// Definir la estructura t_query
+typedef struct {
+    uint32_t id;
+    uint32_t pc;
+    char* path;
+} t_query;
 
 // Variables globales que usa worker.c
 extern t_log* logger;
@@ -15,7 +29,7 @@ extern char* WORKER_ID;
 
 // ---- Inicialización ----
 void iniciar_worker(char* config_path, char* log_path, char* worker_id);
-t_log* iniciar_logger(char* log_path, char* process_name);
+void iniciar_logger_worker(void);
 t_config* iniciar_config(char* config_path);
 void iniciar_memoria();
 
@@ -35,5 +49,8 @@ void ejecutar_query(t_query* q);
 
 // ---- Finalizar ----
 void finalizar_worker(void);
+
+// ---- Funciones de memoria ----
+void memory_destroy(void);
 
 #endif 

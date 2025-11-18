@@ -1,9 +1,8 @@
 #include "queryHelper.h"
 #include "memoryHelper.h"
 
-
-static t_instruccion instruccion_from_string(const char* str);
-static const char* instruccion_to_string(t_instruccion inst);
+static t_query_instruccion instruccion_from_string(const char* str);
+static const char* instruccion_to_string(t_query_instruccion inst);
 static void ejecutar_CREATE(uint32_t id, char* file_tag);
 static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size);
 static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido);
@@ -13,19 +12,22 @@ static void ejecutar_COMMIT(uint32_t id, char* file_tag);
 static void ejecutar_FLUSH(uint32_t id, char* file_tag);
 static void ejecutar_DELETE(uint32_t id, char* file_tag);
 static void ejecutar_END(uint32_t id);
-static bool paquete_es_ok(t_paquete* paquete);
+//static bool paquete_es_ok(t_paquete* paquete);
+
+extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
+extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
 void ejecutar_instruccion(uint32_t id, const char* line) {
     if (!line || strlen(line) == 0) return;
 
     char* copia = strdup(line);
-    char* token = strtok(copia, " ");  // primer palabra = instrucción
+    char* token = strtok(copia, " ");
     if (!token) {
         free(copia);
         return;
     }
 
-    t_instruccion inst = instruccion_from_string(token);
+    t_query_instruccion inst = instruccion_from_string(token);
     log_debug(logger, "Ejecutando instrucción tipo: %s", instruccion_to_string(inst));
 
     char* arg1 = strtok(NULL, " ");
@@ -33,32 +35,31 @@ void ejecutar_instruccion(uint32_t id, const char* line) {
     char* arg3 = strtok(NULL, " ");
     
     switch (inst) {
-        case INST_CREATE:
+        case QUERY_INST_CREATE:
             if (arg1) ejecutar_CREATE(id, arg1);
             break;
-        case INST_TRUNCATE:
+        case QUERY_INST_TRUNCATE:
             if (arg1 && arg2) ejecutar_TRUNCATE(id, arg1, arg2);
             break;
-        case INST_WRITE:
+        case QUERY_INST_WRITE:
             if (arg1 && arg2 && arg3) ejecutar_WRITE(id, arg1, arg2, arg3);
             break;
-        case INST_READ:
+        case QUERY_INST_READ:
             if (arg1 && arg2 && arg3) ejecutar_READ(id, arg1, arg2, arg3);
             break;
-        case INST_TAG:
+        case QUERY_INST_TAG:
             if (arg1 && arg2) ejecutar_TAG(id, arg1, arg2);
             break;
-        case INST_COMMIT:
+        case QUERY_INST_COMMIT:
             if (arg1) ejecutar_COMMIT(id, arg1);
             break;
-        case INST_FLUSH:
+        case QUERY_INST_FLUSH:
             if (arg1) ejecutar_FLUSH(id, arg1);
             break;
-
-        case INST_DELETE:
+        case QUERY_INST_DELETE:
             if (arg1) ejecutar_DELETE(id, arg1);
             break;
-        case INST_END:
+        case QUERY_INST_END:
             ejecutar_END(id);
             break;
         default:
@@ -69,36 +70,36 @@ void ejecutar_instruccion(uint32_t id, const char* line) {
     free(copia);
 }
 
-static t_instruccion instruccion_from_string(const char* str) {
-    if (strcmp(str, "CREATE") == 0) return INST_CREATE;
-    if (strcmp(str, "TRUNCATE") == 0) return INST_TRUNCATE;
-    if (strcmp(str, "WRITE") == 0) return INST_WRITE;
-    if (strcmp(str, "READ") == 0) return INST_READ;
-    if (strcmp(str, "TAG") == 0) return INST_TAG;
-    if (strcmp(str, "COMMIT") == 0) return INST_COMMIT;
-    if (strcmp(str, "FLUSH") == 0) return INST_FLUSH;
-    if (strcmp(str, "DELETE") == 0) return INST_DELETE;
-    if (strcmp(str, "END") == 0) return INST_END;
-    return INST_INVALID;
+static t_query_instruccion instruccion_from_string(const char* str) {
+    if (strcmp(str, "CREATE") == 0) return QUERY_INST_CREATE;
+    if (strcmp(str, "TRUNCATE") == 0) return QUERY_INST_TRUNCATE;
+    if (strcmp(str, "WRITE") == 0) return QUERY_INST_WRITE;
+    if (strcmp(str, "READ") == 0) return QUERY_INST_READ;
+    if (strcmp(str, "TAG") == 0) return QUERY_INST_TAG;
+    if (strcmp(str, "COMMIT") == 0) return QUERY_INST_COMMIT;
+    if (strcmp(str, "FLUSH") == 0) return QUERY_INST_FLUSH;
+    if (strcmp(str, "DELETE") == 0) return QUERY_INST_DELETE;
+    if (strcmp(str, "END") == 0) return QUERY_INST_END;
+    return QUERY_INST_INVALID;
 }
 
-static const char* instruccion_to_string(t_instruccion inst) {
+static const char* instruccion_to_string(t_query_instruccion inst) {
     switch (inst) {
-        case INST_CREATE: return "CREATE";
-        case INST_TRUNCATE: return "TRUNCATE";
-        case INST_WRITE: return "WRITE";
-        case INST_READ: return "READ";
-        case INST_TAG: return "TAG";
-        case INST_COMMIT: return "COMMIT";
-        case INST_FLUSH: return "FLUSH";
-        case INST_DELETE: return "DELETE";
-        case INST_END: return "END";
+        case QUERY_INST_CREATE: return "CREATE";
+        case QUERY_INST_TRUNCATE: return "TRUNCATE";
+        case QUERY_INST_WRITE: return "WRITE";
+        case QUERY_INST_READ: return "READ";
+        case QUERY_INST_TAG: return "TAG";
+        case QUERY_INST_COMMIT: return "COMMIT";
+        case QUERY_INST_FLUSH: return "FLUSH";
+        case QUERY_INST_DELETE: return "DELETE";
+        case QUERY_INST_END: return "END";
         default: return "INVALID";
     }
 }
 
-void enviar_mensaje(op_code codigo, void* buffer, size_t size, int socket) {
-    t_paquete* paquete = crear_paquete(codigo);
+void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
+    t_paquete* paquete = crear_paquete(codigo, logger);
     agregar_a_paquete(paquete, buffer, size);
     enviar_paquete(paquete, socket);
     eliminar_paquete(paquete);
@@ -107,37 +108,32 @@ void enviar_mensaje(op_code codigo, void* buffer, size_t size, int socket) {
 static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_CREATE);
+    t_paquete* paquete = crear_paquete(OP_CREATE, logger);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "CREATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo CREATE %s", file_tag);
-
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
 
-    t_paquete* paquete = crear_paquete(OP_TRUNCATE);
+    t_paquete* paquete = crear_paquete(OP_TRUNCATE, logger);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-    if (paquete_es_ok(respuesta))
+    // CAMBIAR: Usar nueva función auxiliar
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "TRUNCATE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo TRUNCATE %s", file_tag);
-
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
@@ -152,28 +148,27 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
         log_info(logger, "PAGE FAULT en WRITE (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
 
         // Pido al Storage el contenido de esa pagina
-        t_paquete* paquete = crear_paquete(OP_READ);
+        t_paquete* paquete = crear_paquete(OP_READ, logger);
         agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
         agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
         enviar_paquete(paquete, socket_storage);
         eliminar_paquete(paquete);
 
-        t_paquete* resp = recibir_paquete(socket_storage);
-        if (!resp) {
-            log_error(logger, "No se pudo recibir respuesta del Storage para %s (pag=%u)", file_tag, nro_pagina);
-            return;
-        }
-
-        if (!paquete_es_ok(resp)){
-            log_error(logger, "Fallo WRITE %s (dir=%u) en Storage. No se pudo obtener pagina pagina.", file_tag, direccion);
-            eliminar_paquete(resp);
+        //función para recibir página
+        t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
+        if (!resp_buffer) {
+            log_error(logger, "No se pudo recibir página del Storage para %s (pag=%u)", file_tag, nro_pagina);
             return;
         }
 
         log_info(logger, "Página %u de %s cargada desde Storage", nro_pagina, file_tag);
 
-        memory_cargar_pagina(file_tag, nro_pagina, resp->buffer);
-        eliminar_paquete(resp);
+        memory_cargar_pagina(file_tag, nro_pagina, resp_buffer);
+        
+        // Liberar el buffer
+        if (resp_buffer->stream) free(resp_buffer->stream);
+        free(resp_buffer);
+        
         pagina = memory_buscar_pagina(file_tag, nro_pagina);
     }
 
@@ -206,26 +201,24 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         log_info(logger, "PAGE FAULT en READ (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
 
         // pido bloque al Storage
-        t_paquete* paquete = crear_paquete(OP_READ);
+        t_paquete* paquete = crear_paquete(OP_READ, logger);
         agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
         agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
         enviar_paquete(paquete, socket_storage);
         eliminar_paquete(paquete);
 
-        t_paquete* resp = recibir_paquete(socket_storage);
-        if (!resp) {
+        t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
+        if (!resp_buffer) {
             log_error(logger, "Fallo READ %s (dir=%u, size=%u)", file_tag, direccion, size);
             return;
         }
 
-        if (!paquete_es_ok(resp)){
-            log_error(logger, "Fallo al leer página %u desde Storage para %s", nro_pagina, file_tag);
-            eliminar_paquete(resp);
-            return;
-        }
-
-        memory_cargar_pagina(file_tag, nro_pagina, resp->buffer);
-        eliminar_paquete(resp);
+        memory_cargar_pagina(file_tag, nro_pagina, resp_buffer);
+        
+        // Liberar el buffer
+        if (resp_buffer->stream) free(resp_buffer->stream);
+        free(resp_buffer);
+        
         contenido = memory_leer(file_tag, nro_pagina);
     }
 
@@ -247,93 +240,76 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
 
-    t_paquete* paquete = crear_paquete(OP_TAG);
+    t_paquete* paquete = crear_paquete(OP_TAG, logger);
     agregar_a_paquete(paquete, origen, (int)strlen(origen) + 1);
     agregar_a_paquete(paquete, destino, (int)strlen(destino) + 1);
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "TAG %s -> %s exitoso", origen, destino);
     else
         log_error(logger, "Fallo TAG %s -> %s", origen, destino);
 
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_COMMIT);
+    t_paquete* paquete = crear_paquete(OP_COMMIT, logger);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "COMMIT %s exitoso", file_tag);
     else
         log_error(logger, "Fallo COMMIT %s", file_tag);
-
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
      log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_FLUSH);
+    t_paquete* paquete = crear_paquete(OP_FLUSH, logger);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "FLUSH %s exitoso", file_tag);
     else
         log_error(logger, "Fallo FLUSH %s", file_tag);
-
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_DELETE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_DELETE);
+    t_paquete* paquete = crear_paquete(OP_DELETE, logger);
     agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
     enviar_paquete(paquete, socket_storage);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_storage);
-
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "DELETE %s exitoso", file_tag);
     else
         log_error(logger, "Fallo DELETE %s", file_tag);
-
-    eliminar_paquete(respuesta);
 }
 
 static void ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
 
-    t_paquete* paquete = crear_paquete(OP_END);
-    enviar_paquete(paquete, socket_master); // se asume comunicación con Master
+    t_paquete* paquete = crear_paquete(OP_END, logger);
+    enviar_paquete(paquete, socket_master);
     eliminar_paquete(paquete);
 
-    t_paquete* respuesta = recibir_paquete(socket_master);
-        
-    if (paquete_es_ok(respuesta))
+    if (recibir_respuesta_storage_simple(logger, socket_master))
         log_info(logger, "END exitoso - fin de query %u", id);
     else
         log_error(logger, "Fallo END - query %u", id);
-
-    eliminar_paquete(respuesta);
 }
 
+/*
 static bool paquete_es_ok(t_paquete* paquete) {
     return paquete != NULL && paquete->codigo_operacion == OP_OK;
-    // aca se podria agregar logica para verificar si la conexion con storage sigue estando ok, y si no finalizar el worker?
 }
+*/
