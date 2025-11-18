@@ -316,6 +316,8 @@ void* atender_query_control(void* args) {
         close(socket_qc);
         return NULL;
     }
+
+    log_info(logger, "Query recibida - Path: %s, Prioridad: %d", path_query, prioridad);
     
     // Crear nueva query
     pthread_mutex_lock(&mutex_queries);
@@ -335,6 +337,11 @@ void* atender_query_control(void* args) {
     
     // Agregar a ready y planificar
     agregar_query_a_ready(nueva_query);
+
+    log_info(logger, "Query %d agregada a lista READY - Total queries en ready: %d", nueva_query->query_id, list_size(lista_queries_ready));
+
+    // PLANIFICAR INMEDIATAMENTE
+    log_info(logger, "Iniciando planificación para Query %d", nueva_query->query_id);
     planificar_siguiente_query();
     
     // Esperar desconexión del Query Control
@@ -451,6 +458,8 @@ void* proceso_aging(void* args) {
         usleep(config_global->tiempo_aging * 1000); // Convertir ms a microsegundos
         
         pthread_mutex_lock(&mutex_queries);
+
+        bool hay_queries_para_aging = true;
         
         // Incrementar contador de ciclos para cada query en ready
         for (int i = 0; i < list_size(lista_queries_ready); i++) {
@@ -461,7 +470,7 @@ void* proceso_aging(void* args) {
                 
                 // Si se alcanzó el umbral, reducir prioridad
                 if (query->ciclos_en_ready >= 1) {
-                    //int prioridad_anterior = query->prioridad;
+                    int prioridad_anterior = query->prioridad;
                     int nueva_prioridad = query->prioridad - 1;
                     
                     if (nueva_prioridad < 0) {
@@ -470,14 +479,20 @@ void* proceso_aging(void* args) {
                     
                     actualizar_prioridad_query(query, nueva_prioridad);
                     query->ciclos_en_ready = 0; // Reiniciar contador
+
+                    log_debug(logger, "Aging aplicado - Query %d: %d -> %d", 
+                             query->query_id, prioridad_anterior, nueva_prioridad);
                 }
             }
         }
         
         pthread_mutex_unlock(&mutex_queries);
         
-        // Replanificar si hay cambios
-        planificar_siguiente_query();
+        // Replanificar solo si hubo cambios de prioridad
+        if (hay_queries_para_aging) {
+            log_debug(logger, "Aging: Replanificando por cambios de prioridad");
+            planificar_siguiente_query();
+        }
     }
     
     log_info(logger, "Proceso de aging finalizado");
@@ -488,7 +503,13 @@ void planificar_siguiente_query(void) {
     pthread_mutex_lock(&mutex_planificacion);
     pthread_mutex_lock(&mutex_queries);
     pthread_mutex_lock(&mutex_workers);
-    
+
+    // Solo loggear en modo DEBUG para evitar spam
+    if (list_size(lista_queries_ready) > 0 || list_size(lista_workers) > 0) {
+        log_debug(logger, "Planificación - Queries READY: %d, Workers: %d", 
+                 list_size(lista_queries_ready), list_size(lista_workers));
+    }
+
     if (list_is_empty(lista_queries_ready)) {
         pthread_mutex_unlock(&mutex_workers);
         pthread_mutex_unlock(&mutex_queries);
@@ -501,23 +522,39 @@ void planificar_siguiente_query(void) {
     
     if (strcmp(config_global->algoritmo_planificacion, "FIFO") == 0) {
         // Algoritmo FIFO
+        log_info(logger, "Usando algoritmo FIFO");
         worker_seleccionado = obtener_worker_libre();
         if (worker_seleccionado != NULL && !list_is_empty(lista_queries_ready)) {
             query_seleccionada = list_get(lista_queries_ready, 0);
             list_remove(lista_queries_ready, 0);
+            log_info(logger, "Worker %d seleccionado (libre)", worker_seleccionado->worker_id);
         }
     } else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
         // Algoritmo con prioridades
+        log_info(logger, "Usando algoritmo PRIORIDADES");
         query_seleccionada = obtener_query_mayor_prioridad();
         
         if (query_seleccionada != NULL) {
+            log_info(logger, "Query %d seleccionada (prioridad: %d)", 
+                     query_seleccionada->query_id, query_seleccionada->prioridad);
             worker_seleccionado = seleccionar_worker_prioridades(query_seleccionada);
         }
     }
     
     if (worker_seleccionado != NULL && query_seleccionada != NULL) {
+        log_info(logger, "Asignando Query %d a Worker %d", 
+                 query_seleccionada->query_id, worker_seleccionado->worker_id);
         enviar_query_a_worker(query_seleccionada, worker_seleccionado);
+    } else {
+        if (worker_seleccionado == NULL) {
+            log_info(logger, "No hay workers disponibles para asignar");
+        }
+        if (query_seleccionada == NULL) {
+            log_info(logger, "No se pudo seleccionar query para ejecutar");
+        }
     }
+    
+    log_info(logger, "=== FIN PLANIFICACIÓN ===");
     
     pthread_mutex_unlock(&mutex_workers);
     pthread_mutex_unlock(&mutex_queries);
@@ -565,6 +602,7 @@ t_worker* obtener_worker_libre(void) {
     for (int i = 0; i < list_size(lista_workers); i++) {
         t_worker* worker = list_get(lista_workers, i);
         if (!worker->ocupado && worker->conectado) {
+            log_debug(logger, "Worker %d está libre", worker->worker_id);
             return worker;
         }
     }
@@ -933,22 +971,32 @@ void recibir_solicitud_query_control(int socket_qc, char** path_query, int* prio
 }
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
+    
+    log_info(logger, "Enviando Query %d al Worker %d", query->query_id, worker->worker_id);
+
     // Enviar código de operación
     op_code cod_op = EJECUTAR_QUERY;
-    send(worker->socket_worker, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    ssize_t sent = send(worker->socket_worker, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    log_info(logger, "Código OP enviado: %d, bytes: %zd", cod_op, sent);
     
     // Enviar query_id
-    send(worker->socket_worker, &query->query_id, sizeof(int), MSG_NOSIGNAL);
+    sent = send(worker->socket_worker, &query->query_id, sizeof(int), MSG_NOSIGNAL);
+    log_info(logger, "Query ID enviado: %d, bytes: %zd", query->query_id, sent);
     
     // Enviar PC
-    send(worker->socket_worker, &query->pc, sizeof(int), MSG_NOSIGNAL);
+    sent = send(worker->socket_worker, &query->pc, sizeof(int), MSG_NOSIGNAL);
+    log_info(logger, "PC enviado: %d, bytes: %zd", query->pc, sent);
     
     // Enviar tamaño del path
     uint32_t tam_path = strlen(query->path_query);
-    send(worker->socket_worker, &tam_path, sizeof(uint32_t), MSG_NOSIGNAL);
+    sent = send(worker->socket_worker, &tam_path, sizeof(uint32_t), MSG_NOSIGNAL);
+    log_info(logger, "Tamaño path enviado: %u, bytes: %zd", tam_path, sent);
     
     // Enviar path de la query
-    send(worker->socket_worker, query->path_query, tam_path, MSG_NOSIGNAL);
+    sent = send(worker->socket_worker, query->path_query, tam_path, MSG_NOSIGNAL);
+    log_info(logger, "Path enviado: %s, bytes: %zd", query->path_query, sent);
+    
+    log_info(logger, "Query %d enviada exitosamente al Worker %d", query->query_id, worker->worker_id);
 }
 
 void solicitar_desalojo_worker(t_worker* worker) {

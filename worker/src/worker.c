@@ -260,14 +260,18 @@ int handshake_master_enviar_id(void) {
 void bucle_escuchar_master(void) {
     log_info(logger, "Entrando al loop de escucha del Master...");
     while (1) {
+        log_info(logger, "Esperando operación del Master...");
         int cod = recibir_operacion(logger, socket_master);
         if (cod == -1) {
             log_warning(logger, "Se perdió la conexión con Master");
             break;
         }
 
+        log_info(logger, "Operación recibida del Master: %d", cod);
+
         switch (cod) {
             case ASSIGN_QUERY: {
+                log_info(logger, "Recibida orden ASSIGN_QUERY");
                 void* buffer_data;
                 int cod_op = recibir_paquete_completo(logger, socket_master, &buffer_data);
                 if (cod_op <= 0) {
@@ -299,8 +303,7 @@ void bucle_escuchar_master(void) {
                 eliminar_paquete(paquete);
                 break;
             }
-            // manejar desalojos, por ejemplo:
-            // case DESALOJO: ...
+
             default:
                 log_warning(logger, "Cod_op no reconocido desde Master: %d", cod);
                 break;
