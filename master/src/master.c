@@ -947,26 +947,7 @@ void procesar_error_worker(t_worker* worker) {
 
 void recibir_solicitud_query_control(int socket_qc, char** path_query, int* prioridad) {
     log_info(logger, "Recibiendo solicitud de Query Control...");
-    /*
-    //debug
-    log_info(logger, "Path recibido (raw bytes):");
-    for (uint32_t i = 0; i < tam_path; i++) {
-        char c = (*path_query)[i];
-        if (c == '\0') {
-            log_info(logger, "  [%d]: '\\0' (null terminator)", i);
-        } else if (c >= 32 && c <= 126) {
-            log_info(logger, "  [%d]: '%c' (0x%02x)", i, c, (unsigned char)c);
-        } else {
-            log_info(logger, "  [%d]: 0x%02x (non-printable)", i, (unsigned char)c);
-        }
-    }
-
-    // Recibir prioridad
-    int prioridad_network;
-    */
-
-    // El cliente envía un paquete serializado (código de operación ya leído).
-    // Usar la función `recibir_paquete` para deserializar correctamente.
+    
     t_list* elementos = recibir_paquete(logger, socket_qc);
     if (elementos == NULL) {
         log_error(logger, "Error al recibir paquete de Query Control");
@@ -1002,32 +983,38 @@ void recibir_solicitud_query_control(int socket_qc, char** path_query, int* prio
 }
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
-    
     log_info(logger, "Enviando Query %d al Worker %d", query->query_id, worker->worker_id);
 
-    // Enviar código de operación
-    op_code cod_op = EJECUTAR_QUERY;
-    ssize_t sent = send(worker->socket_worker, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
-    log_info(logger, "Código OP enviado: %d, bytes: %zd", cod_op, sent);
+    // Crear paquete con EJECUTAR_QUERY
+    t_paquete* paquete = crear_paquete(EJECUTAR_QUERY, logger);
     
-    // Enviar query_id
-    sent = send(worker->socket_worker, &query->query_id, sizeof(int), MSG_NOSIGNAL);
-    log_info(logger, "Query ID enviado: %d, bytes: %zd", query->query_id, sent);
+    if (paquete == NULL) {
+        log_error(logger, "Error al crear paquete para enviar query al worker");
+        return;
+    }
+
+    // Agregar query_id
+    agregar_a_paquete(paquete, &query->query_id, sizeof(int));
+    log_info(logger, "Query ID agregado: %d", query->query_id);
     
-    // Enviar PC
-    sent = send(worker->socket_worker, &query->pc, sizeof(int), MSG_NOSIGNAL);
-    log_info(logger, "PC enviado: %d, bytes: %zd", query->pc, sent);
+    // Agregar PC
+    agregar_a_paquete(paquete, &query->pc, sizeof(int));
+    log_info(logger, "PC agregado: %d", query->pc);
     
-    // Enviar tamaño del path
-    uint32_t tam_path = strlen(query->path_query);
-    sent = send(worker->socket_worker, &tam_path, sizeof(uint32_t), MSG_NOSIGNAL);
-    log_info(logger, "Tamaño path enviado: %u, bytes: %zd", tam_path, sent);
+    // Agregar path de la query (con tamaño)
+    uint32_t tam_path = strlen(query->path_query) + 1; // +1 para el \0
+    agregar_a_paquete(paquete, &tam_path, sizeof(uint32_t));
+    agregar_a_paquete(paquete, query->path_query, tam_path);
+    log_info(logger, "Path agregado: %s (tamaño: %u)", query->path_query, tam_path);
     
-    // Enviar path de la query
-    sent = send(worker->socket_worker, query->path_query, tam_path, MSG_NOSIGNAL);
-    log_info(logger, "Path enviado: %s, bytes: %zd", query->path_query, sent);
+    // Enviar paquete completo
+    enviar_paquete(paquete, worker->socket_worker);
     
-    log_info(logger, "Query %d enviada exitosamente al Worker %d", query->query_id, worker->worker_id);
+    log_info(logger, "Query %d enviada exitosamente al Worker %d - Total bytes: %d", 
+             query->query_id, worker->worker_id, paquete->buffer->size);
+
+    // Liberar paquete
+    eliminar_paquete(paquete);
 }
 
 void solicitar_desalojo_worker(t_worker* worker) {

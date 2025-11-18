@@ -261,7 +261,7 @@ void bucle_escuchar_master(void) {
     log_info(logger, "Entrando al loop de escucha del Master...");
     while (1) {
         log_info(logger, "Esperando operación del Master...");
-        int cod = recibir_operacion(logger, socket_master);
+        op_code cod = recibir_operacion(logger, socket_master);
         if (cod == -1) {
             log_warning(logger, "Se perdió la conexión con Master");
             break;
@@ -270,37 +270,73 @@ void bucle_escuchar_master(void) {
         log_info(logger, "Operación recibida del Master: %d", cod);
 
         switch (cod) {
-            case ASSIGN_QUERY: {
-                log_info(logger, "Recibida orden ASSIGN_QUERY");
-                void* buffer_data;
-                int cod_op = recibir_paquete_completo(logger, socket_master, &buffer_data);
-                if (cod_op <= 0) {
-                    log_error(logger, "Error al recibir paquete ASSIGN_QUERY");
+            case EJECUTAR_QUERY: {  // Cambiar de ASSIGN_QUERY a EJECUTAR_QUERY
+                log_info(logger, "Recibida orden EJECUTAR_QUERY");
+
+                // Recibir el paquete con los campos serializados (query_id, pc, tam_path, path)
+                t_list* elementos = recibir_paquete(logger, socket_master);
+                if (elementos == NULL) {
+                    log_error(logger, "Error al recibir paquete EJECUTAR_QUERY");
                     break;
                 }
-                t_paquete* paquete = malloc(sizeof(t_paquete));
-                paquete->codigo_operacion = cod_op;
-                paquete->buffer = malloc(sizeof(t_buffer));
-                paquete->buffer->stream = buffer_data;
 
-                if (!paquete) break;
+                // Esperamos 4 elementos: int id, int pc, int tam_path, char[path]
+                if (list_size(elementos) < 3) {
+                    log_error(logger, "Paquete EJECUTAR_QUERY incompleto");
+                    list_destroy_and_destroy_elements(elementos, free);
+                    break;
+                }
 
-                log_info(logger, "Recibida orden ASSIGN_QUERY");                
                 t_query query;
-               
-                int offset = 0;
-                memcpy(&query.id, (char*)paquete->buffer->stream + offset, sizeof(uint32_t));
-                offset += sizeof(uint32_t);
-                memcpy(&query.pc, (char*)paquete->buffer->stream + offset, sizeof(uint32_t));
-                offset += sizeof(uint32_t);
-                query.path = strdup((char*)paquete->buffer->stream + offset);
+                // Elemento 0: query id
+                void* el0 = list_get(elementos, 0);
+                memcpy(&query.id, el0, sizeof(int));
 
-                log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", query.id, query.path);
+                // Elemento 1: pc
+                void* el1 = list_get(elementos, 1);
+                memcpy(&query.pc, el1, sizeof(int));
 
+                // Elemento 2: puede ser tam_path o directamente el path (depende de cómo se serializó)
+                // En nuestro Master serializamos tam_path (uint32_t) y luego el path como elemento separado.
+                char* path_str = NULL;
+                if (list_size(elementos) >= 4) {
+                    // elemento 2 = tam_path, elemento 3 = path
+                    void* el2 = list_get(elementos, 2);
+                    uint32_t tam_path = 0;
+                    memcpy(&tam_path, el2, sizeof(uint32_t));
+                    void* el3 = list_get(elementos, 3);
+                    path_str = strdup((char*)el3);
+                } else {
+                    // Si no hay elemento de tam_path, tomar directamente el tercer elemento como string
+                    void* el2 = list_get(elementos, 2);
+                    path_str = strdup((char*)el2);
+                }
+
+                query.path = path_str;
+
+                log_info(logger, "Query ID recibido: %u", query.id);
+                log_info(logger, "PC recibido: %u", query.pc);
+                log_info(logger, "Path recibido: %s", query.path);
+
+                log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", 
+                         query.id, query.path);
+
+                // Ejecutar la query
                 ejecutar_query(&query);
 
                 free(query.path);
-                eliminar_paquete(paquete);
+
+                // Liberar elementos
+                list_destroy_and_destroy_elements(elementos, free);
+                break;
+            }
+
+            case DESALOJAR_QUERY: {
+                log_info(logger, "Recibida orden DESALOJAR_QUERY");
+                // TODO: Implementar desalojo
+                // Enviar PC actual al Master
+                int pc_actual = 0; // Obtener PC real de la query en ejecución
+                send(socket_master, &pc_actual, sizeof(int), MSG_NOSIGNAL);
                 break;
             }
 
@@ -317,7 +353,23 @@ void ejecutar_query(t_query* q) {
     char fullpath[PATH_MAX];
     
     snprintf(fullpath, sizeof(fullpath), "%s/%s", base_path, q->path);
-    log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", q->id, fullpath);
+    // DEBUG: Mostrar las rutas
+    log_info(logger, "## Query %u: Base path configurado: '%s'", q->id, base_path);
+    log_info(logger, "## Query %u: Path recibido del Master: '%s'", q->id, q->path);
+    log_info(logger, "## Query %u: Ruta completa: '%s'", q->id, fullpath);
+    
+    // Verificar si el directorio base existe
+    struct stat st;
+    if (stat(base_path, &st) == -1) {
+        log_error(logger, "## Query %u: El directorio base no existe: %s", q->id, base_path);
+        return;
+    }
+    
+    // Verificar si el archivo existe
+    if (access(fullpath, F_OK) == -1) {
+        log_error(logger, "## Query %u: El archivo no existe: %s", q->id, fullpath);
+        return;
+    }
 
     FILE* file = fopen(fullpath, "r");
     if (!file) {
