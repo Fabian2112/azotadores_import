@@ -145,44 +145,46 @@ int handshake_storage_pedir_blocksize(void) {
     }
     //
 
-    // Enviar petición GET_BLOCK_SIZE 
-    t_paquete* p = crear_paquete(GET_BLOCK_SIZE, logger);
-    enviar_paquete(p, socket_storage);
-    eliminar_paquete(p);
+    // Enviar petición GET_BLOCK_SIZE
+    log_info(logger, "Enviando GET_BLOCK_SIZE (100) al Storage");
 
-    // Esperar respuesta: BLOCK_SIZE
-    int cod = recibir_operacion(logger, socket_storage);
-    if (cod != BLOCK_SIZE) {
-        log_error(logger, "Handshake con Storage falló: codigo recibido %d", cod);
-        return -1;
-    }
-
-    void* buffer_data;
-    int cod_op = recibir_paquete_completo(logger, socket_storage, &buffer_data);
-    if (cod_op <= 0) {
-        log_error(logger, "Error al recibir paquete BLOCK_SIZE");
-        return -1;
-    }
-
-    // Crear estructura t_paquete manualmente
-    t_paquete* resp = malloc(sizeof(t_paquete));
-    resp->codigo_operacion = cod_op;
-    resp->buffer = malloc(sizeof(t_buffer));
-    resp->buffer->size = sizeof(uint32_t); // Asumiendo que BLOCK_SIZE es uint32_t
-    resp->buffer->stream = buffer_data;
-
-    if (resp->buffer->size != sizeof(uint32_t)) {
-        log_error(logger, "Tamaño de BLOCK_SIZE inválido: %u", resp->buffer->size);
-        eliminar_paquete(resp);
-        return -1;
-    }
-
-    uint32_t size;
-    memcpy(&size, resp->buffer->stream, sizeof(uint32_t)); // Acceder al stream
-    BLOCK_SIZE_BYTES = size;
+    int cod_op = GET_BLOCK_SIZE;
+    int cod_op_network = htonl(cod_op);
     
+    ssize_t sent_bytes = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
+    log_info(logger, "Bytes enviados: %zd", sent_bytes);
+
+    // Esperar respuesta
+    log_info(logger, "Esperando respuesta del Storage...");
+    
+    int cod_respuesta;
+    ssize_t bytes = recv(socket_storage, &cod_respuesta, sizeof(int), MSG_WAITALL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir respuesta del Storage");
+        return -1;
+    }
+    
+    cod_respuesta = ntohl(cod_respuesta);
+    log_info(logger, "Código de operación recibido del Storage: %d", cod_respuesta);
+    
+    if (cod_respuesta != BLOCK_SIZE) {
+        log_error(logger, "Handshake con Storage falló: esperaba %d (BLOCK_SIZE), recibió %d", 
+                 BLOCK_SIZE, cod_respuesta);
+        return -1;
+    }
+
+    // Recibir BLOCK_SIZE
+    uint32_t block_size_network;
+    bytes = recv(socket_storage, &block_size_network, sizeof(uint32_t), MSG_WAITALL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir BLOCK_SIZE del Storage");
+        return -1;
+    }
+    
+    BLOCK_SIZE_BYTES = ntohl(block_size_network);
     log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", BLOCK_SIZE_BYTES);
-    eliminar_paquete(resp);
 
     return 0;
 }
@@ -218,45 +220,39 @@ int handshake_master_enviar_id(void) {
     }
     //
 
-    // Enviar HANDSHAKE_WORKER con el ID del worker
-    t_paquete* p = crear_paquete(HANDSHAKE_WORKER, logger);
-    agregar_a_paquete(p, WORKER_ID, strlen(WORKER_ID) + 1);
-    enviar_paquete(p, socket_master);
-    eliminar_paquete(p);
+    // Enviar HANDSHAKE_WORKER (102) al Master
+    op_code cod_op = HANDSHAKE_WORKER;
+    log_info(logger, "Enviando handshake al Master: código %d", cod_op);
+    
+    ssize_t bytes_sent = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar handshake al Master: %s", strerror(errno));
+        return -1;
+    }
+    
+    log_info(logger, "Handshake enviado al Master (%ld bytes)", bytes_sent);
 
-    // opcional: esperar confirmación del master (si implementaste)
-    int cod = recibir_operacion(logger, socket_master);
-    if (cod == CONFIRMATION) {
-        void* buffer_data;
-        int cod_op = recibir_paquete_completo(logger, socket_master, &buffer_data);
-        if (cod_op <= 0) {
-            log_error(logger, "Error al recibir paquete de confirmación");
-            return -1;
-        }
-        t_paquete* resp = malloc(sizeof(t_paquete));
-        resp->codigo_operacion = cod_op;
-        resp->buffer = malloc(sizeof(t_buffer));
-        resp->buffer->size = sizeof(uint8_t); // Para confirmación de 1 byte
-        resp->buffer->stream = buffer_data;
-        if (resp && resp->buffer && resp->buffer->size == sizeof(uint8_t)) {
-            uint8_t ok = *((uint8_t*) resp->buffer->stream); // Acceder al stream
-            eliminar_paquete(resp);
-            if (ok) {
-                log_info(logger, "Master confirmó handshake del Worker %s", WORKER_ID);
-                return 0;
-            } else {
-                log_warning(logger, "Master rechazó handshake del Worker");
-                return -1;
-            }
-        } else {
-            if (resp) eliminar_paquete(resp);
-            log_warning(logger, "Confirmación del Master inválida");
-            return -1;
-        }
-    } else {
-        // Si no se espera confirmación, no es fatal; dejamos continuar.
-        log_info(logger, "Handshake Master enviado (no se recibió CONFIRMATION, cod=%d).", cod);
+    // Esperar confirmación del Master
+    op_code respuesta;
+    log_info(logger, "Esperando confirmación del Master...");
+    
+    ssize_t bytes_recv = recv(socket_master, &respuesta, sizeof(op_code), MSG_WAITALL);
+    
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir confirmación del Master: %s", strerror(errno));
+        return -1;
+    }
+    
+    log_info(logger, "Respuesta recibida del Master: código %d", respuesta);
+    
+    if (respuesta == CONFIRMATION) {
+        log_info(logger, "✓ Confirmación recibida correctamente del Master");
         return 0;
+    } else {
+        log_error(logger, "✗ Respuesta inesperada del Master: esperaba %d (CONFIRMATION), recibió %d", 
+                 CONFIRMATION, respuesta);
+        return -1;
     }
 }
 

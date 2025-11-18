@@ -242,8 +242,8 @@ void iniciar_servidor_storage() {
         }
         
         // Recibir handshake para identificar tipo de módulo
-        op_code cod_op;
-        ssize_t bytes = recv(socket_cliente, &cod_op, sizeof(op_code), MSG_WAITALL);
+        int cod_op_network;
+        ssize_t bytes = recv(socket_cliente, &cod_op_network, sizeof(int), MSG_WAITALL);
         
         if (bytes <= 0) {
             log_warning(logger, "Cliente se desconectó antes del handshake");
@@ -251,8 +251,12 @@ void iniciar_servidor_storage() {
             continue;
         }
         
-        // Solo aceptar Workers
-        if (cod_op == WORKER) {
+        // Convertir de network byte order
+        int cod_op = ntohl(cod_op_network);
+        log_info(logger, "Handshake recibido - Código OP: %d (network: %d)", cod_op, cod_op_network);
+
+        // Solo aceptar Workers (con GET_BLOCK_SIZE o WORKER)
+        if (cod_op == WORKER || cod_op == GET_BLOCK_SIZE) {
             // Obtener información del cliente
             struct sockaddr_in cliente_addr;
             socklen_t addr_len = sizeof(cliente_addr);
@@ -280,55 +284,29 @@ void iniciar_servidor_storage() {
             
             pthread_mutex_unlock(&mutex_workers_storage);
             
-            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d",
-                     worker->worker_id, cantidad_workers);
-            
-            printf("Worker %d conectado desde %s - Total Workers: %d\n", 
-                   worker->worker_id, cliente_ip, cantidad_workers);
-            
+            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d", worker->worker_id, cantidad_workers);
+
+            // Si el Worker envió GET_BLOCK_SIZE, responder inmediatamente
+            if (cod_op == GET_BLOCK_SIZE) {
+                log_info(logger, "Respondiendo GET_BLOCK_SIZE inmediatamente al Worker %d", worker->worker_id);
+                
+                // Enviar BLOCK_SIZE con endianness correcto
+                int codigo_respuesta = BLOCK_SIZE;
+                int codigo_network = htonl(codigo_respuesta);
+                size_t block_size = 4096;
+                uint32_t block_size_network = htonl((uint32_t)block_size);
+                
+                send(socket_cliente, &codigo_network, sizeof(int), MSG_NOSIGNAL);
+                send(socket_cliente, &block_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+                
+                log_info(logger, "BLOCK_SIZE enviado al Worker %d", worker->worker_id);
+            }
+                   
             // Crear hilo para atender al worker
             pthread_t hilo_worker;
             pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);
             pthread_detach(hilo_worker);
-                    
-        }
-        
-        else if (cod_op == GET_BLOCK_SIZE) {
-        // También es un Worker pidiendo block size
-        log_info(logger, "Worker conectado (vía GET_BLOCK_SIZE) - Socket: %d", socket_cliente);
-        
-        // Crear y agregar worker
-        pthread_mutex_lock(&mutex_workers_storage);
-        
-        t_worker_storage* worker = malloc(sizeof(t_worker_storage));
-        worker->worker_id = contador_worker_id_storage++;
-        worker->socket_worker = socket_cliente;
-        worker->conectado = true;
-        
-        list_add(lista_workers_storage, worker);
-        int cantidad_workers = list_size(lista_workers_storage);
-        
-        pthread_mutex_unlock(&mutex_workers_storage);
-        
-        log_info(logger, "Worker conectado | Worker ID: %d | Total Workers: %d",
-                worker->worker_id, cantidad_workers);
-        
-        // Enviar BLOCK_SIZE al Worker
-        size_t block_size = 4096; // O obtener de la configuración
-        // 1. Primero enviar código de operación BLOCK_SIZE
-        op_code codigo_respuesta = BLOCK_SIZE;  // Asegurar que BLOCK_SIZE = 101
-        send(socket_cliente, &codigo_respuesta, sizeof(op_code), 0);
-
-        // 2. Luego enviar el tamaño del bloque
-        send(socket_cliente, &block_size, sizeof(block_size), 0);
-        
-        // Crear hilo para atender al worker
-        pthread_t hilo_worker;
-        pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);
-        pthread_detach(hilo_worker);
-        }
-        
-        else {
+        } else {
             log_warning(logger, "Tipo de módulo no reconocido (%d) - Cerrando conexión", cod_op);
             close(socket_cliente);
         }
@@ -343,20 +321,53 @@ void* atender_worker_storage(void* args) {
     
     log_info(logger, "Iniciando atención al Worker %d", worker->worker_id);
     
-    // Aca se procesarian las operaciones del worker
-    // Por ahora solo mantiene la conexión y monitorea
-    
+    //Procesar mensajes del worker
     bool conexion_activa = true;
-    char buffer[1];
     
     while (conexion_activa && worker->conectado) {
         // Verificar si la conexión sigue activa
-        ssize_t bytes = recv(worker->socket_worker, buffer, 1, MSG_PEEK);
+        int cod_op_network;
+        ssize_t bytes = recv(worker->socket_worker, &cod_op_network, sizeof(int), MSG_WAITALL);
         
         if (bytes <= 0) {
             conexion_activa = false;
-        } else {
-            usleep(100000); // 100ms
+            break;
+        }
+
+        int cod_op = ntohl(cod_op_network);
+        log_info(logger, "Worker %d envió código OP: %d", worker->worker_id, cod_op);
+
+        switch (cod_op) {
+            case GET_BLOCK_SIZE: {
+                log_info(logger, "Worker %d solicitó BLOCK_SIZE", worker->worker_id);
+                
+                // Enviar respuesta con endianness correcto
+                int codigo_respuesta = BLOCK_SIZE;
+                int codigo_network = htonl(codigo_respuesta);
+                
+                size_t block_size = 4096; // O obtener de configuración
+                uint32_t block_size_network = htonl((uint32_t)block_size);
+                
+                log_info(logger, "Enviando BLOCK_SIZE=%zu (código OP: %d)", block_size, codigo_respuesta);
+                
+                // Enviar código de operación
+                ssize_t sent1 = send(worker->socket_worker, &codigo_network, sizeof(uint32_t), MSG_NOSIGNAL);
+                // Enviar tamaño del bloque
+                ssize_t sent2 = send(worker->socket_worker, &block_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+                
+                if (sent1 <= 0 || sent2 <= 0) {
+                    log_error(logger, "Error al enviar BLOCK_SIZE al Worker %d", worker->worker_id);
+                    conexion_activa = false;
+                } else {
+                    log_info(logger, "BLOCK_SIZE enviado exitosamente al Worker %d", worker->worker_id);
+                }
+                break;
+            }
+            
+            default:
+                log_warning(logger, "Código de operación desconocido del Worker %d: %d", 
+                           worker->worker_id, cod_op);
+                break;
         }
     }
     

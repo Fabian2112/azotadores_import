@@ -21,6 +21,7 @@
 #include <readline/readline.h>
 #include <signal.h>
 #include <unistd.h>         // close, sleep
+#include <sys/ioctl.h>    // Para ioctl()
 #include <sys/mman.h>
 #include <sys/types.h>	 	// ssize_t
 #include <sys/socket.h>     // socket, bind, listen, connect, setsockopt

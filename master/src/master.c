@@ -270,6 +270,14 @@ void iniciar_servidor_master(void) {
                 pthread_create(&hilo_cliente, NULL, atender_worker, args);
                 pthread_detach(hilo_cliente);
                 break;
+
+            case HANDSHAKE_WORKER:  // Código 102 - Handshake específico
+                nombre_modulo = "Worker";
+                log_info(logger, "## Se conecta un Worker (HANDSHAKE_WORKER=102) - Socket: %d", socket_cliente);
+                args->tipo_modulo = WORKER;
+                pthread_create(&hilo_cliente, NULL, atender_worker, args);
+                pthread_detach(hilo_cliente);
+                break;
                 
             default:
                 log_warning(logger, "Tipo de módulo no reconocido: %d", cod_op);
@@ -279,7 +287,7 @@ void iniciar_servidor_master(void) {
         }
 
         // Log adicional mostrando cantidad actual de módulos conectados
-        if (cod_op == QUERY_CONTROL || cod_op == WORKER) {
+        if (cod_op == QUERY_CONTROL || cod_op == WORKER || cod_op == HANDSHAKE_WORKER) {
             pthread_mutex_lock(&mutex_workers);
             int cantidad_workers = list_size(lista_workers);
             pthread_mutex_unlock(&mutex_workers);
@@ -353,9 +361,55 @@ void* atender_worker(void* args) {
     int socket_worker = argumentos->socket_cliente;
     free(argumentos);
     
+    // Si el worker envió HANDSHAKE_WORKER, recibir el ID del worker
+    char* worker_id = NULL;
+
+    // Verificar si hay más datos después del handshake inicial
+    ssize_t bytes_available;
+    if (ioctl(socket_worker, FIONREAD, &bytes_available) == 0 && bytes_available > 0) {
+        log_info(logger, "Datos adicionales disponibles después del handshake: %zd bytes", bytes_available);
+
+        // Recibir el ID del worker si se envió en el handshake
+        uint32_t tam_id;
+        ssize_t bytes_recv = recv(socket_worker, &tam_id, sizeof(uint32_t), MSG_WAITALL | MSG_DONTWAIT);
+
+        if (bytes_recv > 0 && tam_id > 0 && tam_id < 1024) { // Límite razonable
+            worker_id = malloc(tam_id + 1);
+            bytes_recv = recv(socket_worker, worker_id, tam_id, MSG_WAITALL | MSG_DONTWAIT);
+
+            if (bytes_recv > 0) {
+                worker_id[tam_id] = '\0';
+                log_info(logger, "Worker identificado con ID: %s", worker_id);
+            } else {
+                free(worker_id);
+                worker_id = NULL;
+            }
+        }
+    }
+
+    // Enviar confirmación al worker
+    op_code cod_op_confirmacion = CONFIRMATION;
+    if (send(socket_worker, &cod_op_confirmacion, sizeof(op_code), MSG_NOSIGNAL) <= 0) {
+        log_warning(logger, "Error al enviar confirmación al Worker");
+        close(socket_worker);
+        if (worker_id) free(worker_id);
+        return NULL;
+    }
+    
+    log_info(logger, "Confirmación enviada al Worker (CONFIRMATION=103)");
+
+
     // Crear worker
     pthread_mutex_lock(&mutex_workers);
     t_worker* worker = crear_worker(socket_worker);
+
+    // Asignar ID si se recibió
+    if (worker_id != NULL) {
+        // Puedes almacenar el ID del worker si tu estructura t_worker tiene un campo para ello
+        log_info(logger, "Worker %d asociado con ID: %s", worker->worker_id, worker_id);
+        free(worker_id);
+    }
+
     agregar_worker(worker);
     pthread_mutex_unlock(&mutex_workers);
     
