@@ -35,6 +35,7 @@
 #include <errno.h>          // errno
 #include <limits.h>
 #include <arpa/inet.h>
+#include <linux/limits.h>
 
 
 // Constantes que podrían usar otros módulos
