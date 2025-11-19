@@ -415,12 +415,29 @@ void finalizar_worker(void) {
 
 // Función para recibir respuesta simple del Storage (solo código OP_OK)
 bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
-    void* buffer_data;
-    int cod_op = recibir_paquete_completo(logger, socket, &buffer_data);
+    log_info(logger, "Esperando respuesta del Storage...");
+    
+    int cod_op_network;
+    ssize_t bytes = recv(socket, &cod_op_network, sizeof(int), MSG_WAITALL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir respuesta del Storage: %s (bytes: %zd)", 
+                 strerror(errno), bytes);
+        return false;
+    }
+    
+    int cod_op = ntohl(cod_op_network);
+    log_info(logger, "Respuesta recibida del Storage: código %d (OP_OK=%d)", 
+             cod_op, OP_OK);
     
     bool resultado = (cod_op == OP_OK);
     
-    if (buffer_data) free(buffer_data);
+    if (resultado) {
+        log_info(logger, "Operación exitosa en Storage");
+    } else {
+        log_error(logger, "Operación falló en Storage (código: %d)", cod_op);
+    }
+    
     return resultado;
 }
 

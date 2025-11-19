@@ -18,6 +18,8 @@ extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
 extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
 void ejecutar_instruccion(uint32_t id, const char* line) {
+    log_info(logger, "## Query %u: Ejecutando instrucción: %s", id, line);
+
     if (!line || strlen(line) == 0) return;
 
     char* copia = strdup(line);
@@ -105,25 +107,78 @@ void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socke
     eliminar_paquete(paquete);
 }
 
+// Función auxiliar para parsear file:tag y separar en filename y tag
+static void parse_file_tag(const char* file_tag_str, char** filename, char** tag) {
+    if (!file_tag_str) {
+        *filename = strdup("unknown");
+        *tag = strdup("BASE");
+        return;
+    }
+    
+    char* copia = strdup(file_tag_str);
+    char* separador = strchr(copia, ':');
+    
+    if (separador) {
+        *separador = '\0';
+        *filename = strdup(copia);
+        *tag = strdup(separador + 1);
+        
+        // Validar que el tag no esté vacío
+        if (strlen(*tag) == 0) {
+            free(*tag);
+            *tag = strdup("BASE");
+        }
+    } else {
+        // Si no hay ':', usar el string completo como filename y tag por defecto
+        *filename = strdup(copia);
+        *tag = strdup("BASE");
+    }
+    
+    free(copia);
+    
+    log_debug(logger, "Parseado file:tag: '%s' -> filename='%s', tag='%s'", 
+              file_tag_str, *filename, *tag);
+}
+
+// Función auxiliar para enviar string al storage
+static void enviar_string_storage(const char* str, int socket) {
+    uint32_t tam_str = htonl((uint32_t)(strlen(str) + 1));
+    send(socket, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    send(socket, str, strlen(str) + 1, MSG_NOSIGNAL);
+}
+
+// CREATE ahora recibe filename y tag
 static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
 
-    // Enviar código de operación con conversión explícita
+    // Parsear file_tag en filename y tag
+    char* filename;
+    char* tag;
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "CREATE parseado: filename='%s', tag='%s'", filename, tag);
+
+    // Enviar código de operación
     int cod_op = htonl(OP_CREATE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+
+    log_info(logger, "Enviando CREATE para %s:%s al Storage", filename, tag);
     
-    // Enviar tamaño del string
-    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
-    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    // Enviar filename
+    enviar_string_storage(filename, socket_storage);
     
-    // Enviar string
-    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+    // Enviar tag
+    enviar_string_storage(tag, socket_storage);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
-        log_info(logger, "CREATE %s exitoso", file_tag);
+        log_info(logger, "CREATE %s:%s exitoso", filename, tag);
     else
-        log_error(logger, "Fallo CREATE %s", file_tag);
+        log_error(logger, "Fallo CREATE %s:%s", filename, tag);
+    
+    free(filename);
+    free(tag);
 }
+
 
 static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);

@@ -32,6 +32,7 @@
 #include <stdbool.h>
 #include <pthread.h>        // pthread_create, pthread_join
 #include <libgen.h>  // Para dirname()
+#include <dirent.h>
 
 #include <errno.h>          // errno
 #include <limits.h>
