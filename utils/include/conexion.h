@@ -14,7 +14,7 @@
 
 #include <commons/string.h>
 #include <commons/temporal.h>
-#include "commons/crypto.h"
+#include <commons/crypto.h>
 #include <commons/collections/queue.h>
 #include <semaphore.h>
 
@@ -175,8 +175,8 @@ typedef enum
     OP_END = 208,
 
     //Respuestas
-    OP_OK=1,
-    OP_ERROR=0,
+    OP_OK=209,
+    OP_ERROR=1,
 
     MENSAJE,
     PAQUETE,

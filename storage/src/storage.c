@@ -504,16 +504,332 @@ static int remove_directory_recursive(const char* path) {
 }
 
 
+// En storage.c - Función create_initial_file completamente corregida
+int create_initial_file(storage_t* storage) {
+    log_info(logger, "Creando initial_file con tag BASE...");
+    
+    // 1. CREAR BLOQUE FÍSICO 0
+
+    char block0_path[MAX_PATH_LENGTH * 2];
+    int written = snprintf(block0_path, sizeof(block0_path), "%s/%s/block0000.dat", 
+             storage->root_path, PHYSICAL_BLOCKS_DIR);
+    
+    if (written < 0 || written >= (int)sizeof(block0_path)) {
+        log_error(logger, "Ruta demasiado larga para block0000.dat");
+        return -1;
+    }
+    
+    log_info(logger, "Creando bloque físico 0: %s", block0_path);
+    
+    // Crear y escribir el bloque físico 0 lleno de caracteres '0'
+    int fd = open(block0_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd == -1) {
+        log_error(logger, "Error al crear bloque físico 0: %s", strerror(errno));
+        return -1;
+    }
+
+    // Llenar el bloque con caracteres '0'
+    char* zero_block = malloc(storage->block_size);
+    if (!zero_block) {
+        log_error(logger, "Error al allocar memoria para bloque cero");
+        close(fd);
+        return -1;
+    }
+    
+    memset(zero_block, '0', storage->block_size);
+    
+    ssize_t bytes_written = write(fd, zero_block, storage->block_size);
+    free(zero_block);
+    close(fd);
+    
+    if (bytes_written != storage->block_size) {
+        log_error(logger, "Error al escribir bloque físico 0: %zd bytes de %zu", bytes_written, storage->block_size);
+        return -1;
+    }
+    
+    log_info(logger, "Bloque físico 0 creado exitosamente (%zu bytes llenos de '0')", storage->block_size);
+    
+
+    // 2. RESERVAR BLOQUE 0 EN BITMAP
+
+    bitmap_set(storage->bitmap, 0, true);
+    if (!bitmap_save(storage->bitmap)) {
+        log_error(logger, "Error al guardar bitmap después de reservar bloque 0");
+        return -1;
+    }
+    
+    log_info(logger, "Bloque 0 reservado en bitmap");
+    
+
+    // 3. CALCULAR HASH Y AGREGAR AL ÍNDICE
+
+    // Leer el archivo y calcular hash correctamente
+    char* file_content = malloc(storage->block_size);
+    if (!file_content) {
+        log_error(logger, "Error al allocar memoria para leer bloque 0");
+        return -1;
+    }
+    
+    // Leer el contenido del bloque para calcular hash
+    fd = open(block0_path, O_RDONLY);
+    if (fd == -1) {
+        log_error(logger, "Error al abrir bloque 0 para calcular hash: %s", strerror(errno));
+        free(file_content);
+        return -1;
+    }
+    
+    ssize_t bytes_read = read(fd, file_content, storage->block_size);
+    close(fd);
+    
+    if (bytes_read != storage->block_size) {
+        log_error(logger, "Error al leer bloque 0 para calcular hash: %zd bytes de %zu", bytes_read, storage->block_size);
+        free(file_content);
+        return -1;
+    }
+    
+    char* hash = crypto_md5(file_content, storage->block_size);
+    free(file_content);
+    
+    if (!hash) {
+        log_error(logger, "Error al calcular hash del bloque 0");
+        return -1;
+    }
+    
+    // Agregar al índice de hashes
+    config_set_value(storage->blocks_hash_index, hash, "block0000");
+    
+    // Guardar índice de hashes
+    char hash_index_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(hash_index_path, sizeof(hash_index_path), "%s/blocks_hash_index.config", storage->root_path);
+    if (written < 0 || written >= (int)sizeof(hash_index_path)) {
+        log_error(logger, "Ruta demasiado larga para blocks_hash_index.config");
+        free(hash);
+        return -1;
+    }
+    
+    // Guardar el archivo de índice
+    FILE* hash_file = fopen(hash_index_path, "w");
+    if (!hash_file) {
+        log_error(logger, "Error al crear blocks_hash_index.config: %s", strerror(errno));
+        free(hash);
+        return -1;
+    }
+    
+    // Escribir manualmente el hash en el archivo
+    fprintf(hash_file, "%s=block0000\n", hash);
+    fclose(hash_file);
+    
+    log_info(logger, "Hash del bloque 0 agregado al índice: %s", hash);
+    free(hash);
+    
+    // 4. CREAR ESTRUCTURA DE initial_file
+    
+    // 4.1 Crear directorio initial_file
+    char initial_file_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(initial_file_path, sizeof(initial_file_path), "%s/%s/initial_file", 
+             storage->root_path, FILES_DIR);
+    
+    if (written < 0 || written >= (int)sizeof(initial_file_path)) {
+        log_error(logger, "Ruta demasiado larga para initial_file");
+        return -1;
+    }
+    
+    log_info(logger, "Creando directorio initial_file: %s", initial_file_path);
+    if (mkdir(initial_file_path, 0755) == -1 && errno != EEXIST) {
+        log_error(logger, "Error al crear directorio initial_file: %s", strerror(errno));
+        return -1;
+    }
+
+    // 4.2 Crear directorio BASE (tag)
+    char base_tag_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(base_tag_path, sizeof(base_tag_path), "%s/BASE", initial_file_path);
+    
+    if (written < 0 || written >= (int)sizeof(base_tag_path)) {
+        log_error(logger, "Ruta demasiado larga para BASE");
+        return -1;
+    }
+    
+    log_info(logger, "Creando directorio BASE: %s", base_tag_path);
+    if (mkdir(base_tag_path, 0755) == -1 && errno != EEXIST) {
+        log_error(logger, "Error al crear directorio BASE: %s", strerror(errno));
+        return -1;
+    }
+
+    // 4.3 Crear directorio logical_blocks
+    char logical_blocks_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(logical_blocks_path, sizeof(logical_blocks_path), "%s/%s", base_tag_path, LOGICAL_BLOCKS_DIR);
+    
+    if (written < 0 || written >= (int)sizeof(logical_blocks_path)) {
+        log_error(logger, "Ruta demasiado larga para logical_blocks");
+        return -1;
+    }
+    
+    log_info(logger, "Creando directorio logical_blocks: %s", logical_blocks_path);
+    if (mkdir(logical_blocks_path, 0755) == -1 && errno != EEXIST) {
+        log_error(logger, "Error al crear directorio logical_blocks: %s", strerror(errno));
+        return -1;
+    }
+
+    // 5. CREAR METADATA.CONFIG
+
+    char metadata_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s", base_tag_path, METADATA_FILENAME);
+    
+    if (written < 0 || written >= (int)sizeof(metadata_path)) {
+        log_error(logger, "Ruta demasiado larga para metadata.config");
+        return -1;
+    }
+    
+    log_info(logger, "Creando metadata.config: %s", metadata_path);
+    
+    // Crear archivo metadata primero
+    FILE* metadata_file = fopen(metadata_path, "w");
+    if (!metadata_file) {
+        log_error(logger, "Error al crear archivo metadata: %s", strerror(errno));
+        return -1;
+    }
+    fclose(metadata_file);
+    
+    // Crear configuración de metadata
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        log_error(logger, "Error al cargar metadata de initial_file");
+        return -1;
+    }
+    
+    // Configurar valores según especificación
+    config_set_value(metadata, "TAMAÑO", string_itoa(storage->block_size)); // 1 bloque de tamaño completo
+    config_set_value(metadata, "BLOCKS", "[0]"); // Solo bloque físico 0
+    config_set_value(metadata, "ESTADO", "COMMITED"); // Confirmado según especificación
+    
+    if (!config_save(metadata)) {
+        log_error(logger, "Error al guardar metadata de initial_file");
+        config_destroy(metadata);
+        return -1;
+    }
+    
+    config_destroy(metadata);
+    log_info(logger, "metadata.config creado exitosamente");
+
+    // 6. CREAR HARD LINK DEL BLOQUE LÓGICO
+
+    char logical_block_path[MAX_PATH_LENGTH * 2];
+    written = snprintf(logical_block_path, sizeof(logical_block_path), "%s/000000.dat", logical_blocks_path);
+    
+    if (written < 0 || written >= (int)sizeof(logical_block_path)) {
+        log_error(logger, "Ruta demasiado larga para logical block");
+        return -1;
+    }
+    
+    log_info(logger, "Creando hard link: %s -> %s", logical_block_path, block0_path);
+    
+    // Eliminar archivo existente si existe (por si acaso)
+    unlink(logical_block_path);
+    
+    // Crear hard link al bloque físico 0
+    if (link(block0_path, logical_block_path) == -1) {
+        log_error(logger, "Error al crear hard link: %s", strerror(errno));
+        return -1;
+    }
+
+    // 7. VERIFICAR ESTRUCTURA COMPLETA
+
+    log_info(logger, "Verificando estructura creada...");
+    
+    struct stat st;
+    int verification_ok = 1;
+    
+    // Verificar que existe el bloque físico
+    if (stat(block0_path, &st) == -1) {
+        log_error(logger, "Bloque físico 0 no existe: %s", block0_path);
+        verification_ok = 0;
+    }
+    
+    // Verificar que existe el metadata
+    if (stat(metadata_path, &st) == -1) {
+        log_error(logger, "metadata.config no existe: %s", metadata_path);
+        verification_ok = 0;
+    }
+    
+    // Verificar que existe el hard link
+    if (stat(logical_block_path, &st) == -1) {
+        log_error(logger, "Bloque lógico no existe: %s", logical_block_path);
+        verification_ok = 0;
+    }
+    
+    if (!verification_ok) {
+        log_error(logger, "Fallo la verificación de la estructura de initial_file");
+        return -1;
+    }
+
+    log_info(logger, "initial_file:BASE creado exitosamente con la estructura completa");
+    log_info(logger, "  - Bloque físico: %s", block0_path);
+    log_info(logger, "  - Metadata: %s", metadata_path);
+    log_info(logger, "  - Bloque lógico: %s", logical_block_path);
+    log_info(logger, "  - Tamaño: %zu bytes", storage->block_size);
+    log_info(logger, "  - Estado: COMMITED");
+    log_info(logger, "  - Bloques físicos: [0]");
+    
+    return 0;
+}
+
+
+
 int initialize_fresh_storage(storage_t* storage) {
     log_info(logger, "Inicializando storage desde cero (FRESH_START)...");
        
-    storage->total_blocks = calculate_total_blocks(storage->fs_size, storage->block_size);
+    // 0. CARGAR CONFIGURACIÓN DEL SUPERBLOCK EXISTENTE
+    
+    // Cargar el superblock.config existente para obtener FS_SIZE y BLOCK_SIZE
+    char superblock_path[MAX_PATH_LENGTH * 2];
 
+    int written = snprintf(superblock_path, sizeof(superblock_path), "%s/superblock.config", storage->root_path);
+    
+    if (written < 0 || written >= (int)sizeof(superblock_path)) {
+        log_error(logger, "Ruta demasiado larga para superblock.config");
+        return -1;
+    }
+    
+    // Cargar el superblock existente
+    storage->superblock = config_create(superblock_path);
+    if (!storage->superblock) {
+        log_error(logger, "Error al cargar superblock.config existente: %s", superblock_path);
+        return -1;
+    }
+    
+    // Obtener valores del superblock existente
+    storage->fs_size = config_get_int_value(storage->superblock, "FS_SIZE");
+    storage->block_size = config_get_int_value(storage->superblock, "BLOCK_SIZE");
+    
+    // Verificar que los valores sean válidos
+    if (storage->fs_size == 0) {
+        log_error(logger, "Error: FS_SIZE en superblock.config no puede ser 0");
+        config_destroy(storage->superblock);
+        return -1;
+    }
+    
+    if (storage->block_size == 0) {
+        log_error(logger, "Error: BLOCK_SIZE en superblock.config no puede ser 0");
+        config_destroy(storage->superblock);
+        return -1;
+    }
+    
+    log_info(logger, "Configuración cargada de superblock.config: FS_SIZE=%zu, BLOCK_SIZE=%zu", 
+             storage->fs_size, storage->block_size);
+    
+    // Calcular total de bloques
+    storage->total_blocks = calculate_total_blocks(storage->fs_size, storage->block_size);
+    
+    if (storage->total_blocks == 0) {
+        log_error(logger, "Error: No se pudieron calcular los bloques totales");
+        config_destroy(storage->superblock);
+        return -1;
+    }
+    
+    log_info(logger, "Total de bloques calculado: %zu", storage->total_blocks);
 
     // LIMPIAR VOLUMEN EXISTENTE (FRESH_START)
     log_info(logger, "FRESH_START: Limpiando volumen existente...");
-
-    int written;
 
     // 1. Eliminar directorio files y todo su contenido
     char files_path[MAX_PATH_LENGTH * 2];
@@ -599,15 +915,9 @@ int initialize_fresh_storage(storage_t* storage) {
         }
     }
     
-    // Verificar que se pueden crear los directorios
-    char test_dir[MAX_PATH_LENGTH * 2];
-    snprintf(test_dir, sizeof(test_dir), "%s/%s", storage->root_path, FILES_DIR);
-    
-    log_info(logger, "Creando directorio files: %s", test_dir);
-    if (mkdir(test_dir, 0755) == -1 && errno != EEXIST) {
-        log_error(logger, "Error al crear directorio files: %s", strerror(errno));
-        return -1;
-    }
+    // CREAR ESTRUCTURA NUEVA
+
+    log_info(logger, "FRESH_START: Creando nueva estructura de storage...");
 
     // Crear directorio raíz si no existe
     struct stat st = {0};
@@ -626,57 +936,101 @@ int initialize_fresh_storage(storage_t* storage) {
     }
     
     // Crear estructura de directorios requerida
-    char path[MAX_PATH_LENGTH];
+    char path[MAX_PATH_LENGTH*2];
     
     // 1. Crear bitmap.bin
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/bitmap.bin", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
+    written = snprintf(path, sizeof(path), "%s/bitmap.bin", storage->root_path);
+    if (written < 0 || written >= (int)sizeof(path)) {
         log_error(logger, "Ruta demasiado larga para bitmap.bin");
         return -1;
     }
-    // storage->bitmap = bitmap_create(path, storage->total_blocks);
+
+    // Inicializar bitmap con los valores del superblock
+    log_info(logger, "Creando bitmap con %zu bloques en: %s", storage->total_blocks, path);
+    storage->bitmap = bitmap_create(path, storage->total_blocks);
+    if (!storage->bitmap) {
+        log_error(logger, "Error al crear bitmap");
+        config_destroy(storage->superblock);
+        return -1;
+    }
     
     // 2. Crear blocks_hash_index.config
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/blocks_hash_index.config", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
-        log_error(logger, "Ruta demasiado larga para blocks_hash_index.config");
+written = snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->root_path);
+    if (written < 0 || written >= (int)sizeof(path)) {
+        log_error(logger, "Ruta demasiado largo para blocks_hash_index.config");
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
         return -1;
     }
-    FILE* hash_index = fopen(path, "w");
-    if (hash_index) fclose(hash_index);
+    
+    // Crear blocks_hash_index.config vacío
+    FILE* hash_file = fopen(path, "w");
+    if (!hash_file) {
+        log_error(logger, "Error al crear blocks_hash_index.config: %s", strerror(errno));
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        return -1;
+    }
+    fclose(hash_file);
+    
+    // Inicializar blocks_hash_index en memoria
+    storage->blocks_hash_index = config_create(path);
+    if (!storage->blocks_hash_index) {
+        log_error(logger, "Error al crear blocks_hash_index config");
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        return -1;
+    }
     
     // 3. Crear directorio physical_blocks
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/physical_blocks", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
+    written = snprintf(path, sizeof(path), "%s/%s", storage->root_path, PHYSICAL_BLOCKS_DIR);
+    if (written < 0 || written >= (int)sizeof(path)) {
         log_error(logger, "Ruta demasiado larga para physical_blocks");
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        config_destroy(storage->blocks_hash_index);
         return -1;
     }
-    mkdir(path, 0755);
+    
+    log_info(logger, "Creando directorio physical_blocks: %s", path);
+    if (mkdir(path, 0755) == -1 && errno != EEXIST) {
+        log_error(logger, "Error al crear directorio physical_blocks: %s", strerror(errno));
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        config_destroy(storage->blocks_hash_index);
+        return -1;
+    }
     
     // 4. Crear directorio files
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/files", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
+    written = snprintf(path, sizeof(path), "%s/%s", storage->root_path, FILES_DIR);
+    if (written < 0 || written >= (int)sizeof(path)) {
         log_error(logger, "Ruta demasiado larga para files");
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        config_destroy(storage->blocks_hash_index);
         return -1;
     }
-    mkdir(path, 0755);
+    
+    log_info(logger, "Creando directorio files: %s", path);
+    if (mkdir(path, 0755) == -1 && errno != EEXIST) {
+        log_error(logger, "Error al crear directorio files: %s", strerror(errno));
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        config_destroy(storage->blocks_hash_index);
+        return -1;
+    }
     
     // 5. Crear initial_file con tag BASE
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/files/initial_file", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
-        log_error(logger, "Ruta demasiado larga para initial_file");
+    log_info(logger, "FRESH_START: Creando initial_file:BASE completo...");
+    if (create_initial_file(storage) != 0) {
+        log_error(logger, "Error al crear initial_file");
+        config_destroy(storage->superblock);
+        bitmap_destroy(storage->bitmap);
+        config_destroy(storage->blocks_hash_index);
         return -1;
     }
-    mkdir(path, 0755);
     
-    written = snprintf(path, MAX_PATH_LENGTH, "%s/files/initial_file/BASE", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
-        log_error(logger, "Ruta demasiado larga para BASE");
-        return -1;
-    }
-    mkdir(path, 0755);
-    
-    log_info(logger, "Storage inicializado exitosamente");
+    log_info(logger, "FRESH_START: Storage formateado e inicializado exitosamente");
     return 0;
 }
 
@@ -784,14 +1138,19 @@ char* recibir_string_directo(int socket, uint32_t tam) {
 }
 
 // Función auxiliar para enviar respuesta OK
-void enviar_ok(int socket) {
+void enviar_ok(int socket_cliente) {
+    // Asegurar que OP_OK está definido correctamente
+    #ifndef OP_OK
+    #define OP_OK 209
+    #endif
+    
     int respuesta = htonl(OP_OK);
-    ssize_t bytes_sent = send(socket, &respuesta, sizeof(int), MSG_NOSIGNAL);
+    ssize_t bytes_sent = send(socket_cliente, &respuesta, sizeof(int), MSG_NOSIGNAL);
     
     if (bytes_sent <= 0) {
         log_error(logger, "Error al enviar OP_OK: %s", strerror(errno));
     } else {
-        log_info(logger, "OP_OK enviado exitosamente (%zd bytes)", bytes_sent);
+        log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zd)", OP_OK, bytes_sent);
     }
 }
 
@@ -1004,6 +1363,318 @@ void manejar_create_file(int socket_cliente) {
     free(tag);
 }
 
+// Función para obtener el estado de un archivo
+int get_file_status(storage_t* storage, const char* filename, const char* tag) {
+    char metadata_path[MAX_PATH_LENGTH * 2];
+    int written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s/%s/%s/%s", 
+             storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+    
+    if (written < 0 || written >= (int)sizeof(metadata_path)) {
+        log_error(logger, "Path demasiado largo en get_file_status");
+        return -1;
+    }
+    
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        return -1;
+    }
+    
+    char* estado = config_get_string_value(metadata, "ESTADO");
+    int status = -1;
+    
+    if (estado && strcmp(estado, "COMMITED") == 0) {
+        status = COMMITED;
+    } else if (estado && strcmp(estado, "WORK_IN_PROGRESS") == 0) {
+        status = WORK_IN_PROGRESS;
+    }
+    
+    config_destroy(metadata);
+    return status;
+}
+
+
+// Función para obtener la lista de bloques de un archivo
+t_list* get_file_blocks(storage_t* storage, const char* filename, const char* tag) {
+    t_list* blocks = list_create();
+    char metadata_path[MAX_PATH_LENGTH * 2];
+    int written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s/%s/%s/%s", 
+             storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+    
+    if (written < 0 || written >= (int)sizeof(metadata_path)) {
+        log_error(logger, "Path demasiado largo en get_file_blocks");
+        return blocks;
+    }
+    
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        return blocks;
+    }
+    
+    char* blocks_str = config_get_string_value(metadata, "BLOCKS");
+    if (blocks_str && strlen(blocks_str) > 2) {
+        char* blocks_copy = string_duplicate(blocks_str);
+        blocks_copy[strlen(blocks_copy)-1] = '\0'; // Remover ']'
+        char** blocks_array = string_split(blocks_copy + 1, ","); // Remover '['
+        
+        for (int i = 0; blocks_array[i] != NULL; i++) {
+            int block_num = atoi(blocks_array[i]);
+            list_add(blocks, (void*)(long)block_num);
+            free(blocks_array[i]);
+        }
+        free(blocks_array);
+        free(blocks_copy);
+    }
+    
+    config_destroy(metadata);
+    return blocks;
+}
+
+// Función para liberar un bloque físico
+void free_physical_block(storage_t* storage, int block_num) {
+    if (block_num >= 0 && block_num < storage->total_blocks) {
+        bitmap_set(storage->bitmap, block_num, false);
+        bitmap_save(storage->bitmap);
+        log_info(logger, "Bloque físico %d liberado", block_num);
+    }
+}
+
+// Función para obtener la ruta de un bloque lógico
+char* get_logical_block_path(storage_t* storage, const char* filename, const char* tag, size_t block_num) {
+    char* path = malloc(MAX_PATH_LENGTH * 2);
+    int written = snprintf(path, MAX_PATH_LENGTH * 2, "%s/%s/%s/%s/%s/%06lu.dat", 
+             storage->root_path, FILES_DIR, filename, tag, LOGICAL_BLOCKS_DIR, block_num);
+    
+    if (written < 0 || written >= MAX_PATH_LENGTH * 2) {
+        log_error(logger, "Path demasiado largo en get_logical_block_path");
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+
+int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size) {
+    pthread_mutex_lock(&storage->mutex);
+    apply_operation_delay(storage);
+    
+    log_info(logger, "TRUNCATE_FILE: Truncando %s:%s a tamaño %zu", filename, tag, new_size);
+    
+    // Verificar que el archivo existe
+    char metadata_path[PATH_MAX];
+    int written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s/%s/%s/%s", 
+             storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+    
+    if (written < 0 || written >= (int)sizeof(metadata_path)) {
+        log_error(logger, "TRUNCATE_FILE: Path demasiado largo");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    if (access(metadata_path, F_OK) != 0) {
+        log_error(logger, "TRUNCATE_FILE: Archivo %s:%s no existe", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // Verificar estado (no se puede truncar COMMITED)
+    if (get_file_status(storage, filename, tag) == COMMITED) {
+        log_error(logger, "TRUNCATE_FILE: No se puede truncar archivo COMMITED %s:%s", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // Cargar metadata actual
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        log_error(logger, "TRUNCATE_FILE: Error al cargar metadata de %s:%s", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    size_t current_size = config_get_int_value(metadata, "TAMAÑO");
+    t_list* current_blocks = get_file_blocks(storage, filename, tag);
+    
+    log_info(logger, "TRUNCATE_FILE: Tamaño actual: %zu, nuevo: %zu", current_size, new_size);
+    
+    size_t current_block_count = list_size(current_blocks);
+    size_t new_block_count = (new_size + storage->block_size - 1) / storage->block_size;
+    
+    if (new_size > current_size) {
+        // Aumentar tamaño - asignar nuevos bloques que apunten al bloque 0
+        for (size_t i = current_block_count; i < new_block_count; i++) {
+            list_add(current_blocks, (void*)0); // Apuntar al bloque físico 0
+        }
+        
+        // Crear hard links para los nuevos bloques
+        // Path a bloque físico 0
+        char block0_path[PATH_MAX];
+        written = snprintf(block0_path, sizeof(block0_path),
+                           "%s/%s/block0000.dat",
+                           storage->root_path, PHYSICAL_BLOCKS_DIR);
+        if (written < 0 || written >= (int)sizeof(block0_path)) {
+            log_error(logger, "TRUNCATE_FILE: Path block0 demasiado largo");
+            goto cleanup_error;
+        }
+        
+        // Path base de bloques lógicos
+        char logical_blocks_path[PATH_MAX];
+        written = snprintf(logical_blocks_path, sizeof(logical_blocks_path),
+                           "%s/%s/%s/%s/%s",
+                           storage->root_path, FILES_DIR, filename, tag, LOGICAL_BLOCKS_DIR);
+        if (written < 0 || written >= (int)sizeof(logical_blocks_path)) {
+            log_error(logger, "TRUNCATE_FILE: Path logical_blocks demasiado largo");
+            goto cleanup_error;
+        }
+
+
+        // Crear hard links
+        for (size_t i = current_block_count; i < new_block_count; i++) {
+            char logical_block_path[PATH_MAX];
+            written = snprintf(logical_block_path, sizeof(logical_block_path),
+                               "%s/%06lu.dat", logical_blocks_path, i);
+
+            if (written < 0 || written >= (int)sizeof(logical_block_path)) {
+                log_error(logger, "TRUNCATE_FILE: Path lógico demasiado largo");
+                goto cleanup_error;
+            }
+
+            if (link(block0_path, logical_block_path) == -1 && errno != EEXIST) {
+                log_error(logger, "TRUNCATE_FILE: Error al crear hard link: %s", strerror(errno));
+            }
+        }
+        
+    } else {
+        // Reducir tamaño - liberar bloques sobrantes
+        for (size_t i = new_block_count; i < current_block_count; i++) {
+            int physical_block = (int)(long)list_get(current_blocks, i);
+            
+            // Verificar si el bloque físico es referenciado por otros archivos
+            bool referenced = false;
+            
+            if (!referenced && physical_block != 0) { // No liberar bloque 0
+                free_physical_block(storage, physical_block);
+            }
+            
+            // Eliminar bloque lógico
+            char* logical_path = get_logical_block_path(storage, filename, tag, i);
+            if (logical_path) {
+                unlink(logical_path);
+                free(logical_path);
+            }
+        }
+        
+        // Truncar la lista de bloques
+        while (list_size(current_blocks) > new_block_count) {
+            list_remove(current_blocks, list_size(current_blocks) - 1);
+        }
+    }
+    
+    // Actualizar metadata
+    char new_blocks_str[4096] = "[";
+    new_blocks_str[0] = '\0';
+    strcat(new_blocks_str, "[");
+
+    for (int i = 0; i < list_size(current_blocks); i++) {
+        char num[20];
+        snprintf(num, sizeof(num), "%d", (int)(long)list_get(current_blocks, i));
+        strcat(new_blocks_str, num);
+        if (i < list_size(current_blocks) - 1) strcat(new_blocks_str, ",");
+    }
+    strcat(new_blocks_str, "]");
+
+    // Actualizar archivo metadata manualmente
+    FILE* metadata_file = fopen(metadata_path, "w");
+    if (!metadata_file) {
+        log_error(logger, "TRUNCATE_FILE: Error al abrir metadata para escritura");
+        goto cleanup_error;
+    }
+    
+    fprintf(metadata_file, "TAMAÑO=%zu\n", new_size);
+    fprintf(metadata_file, "BLOCKS=%s\n", new_blocks_str);
+    
+    // Mantener el estado actual
+    char* current_status = config_get_string_value(metadata, "ESTADO");
+    if (current_status) {
+        fprintf(metadata_file, "ESTADO=%s\n", current_status);
+    } else {
+        fprintf(metadata_file, "ESTADO=WORK_IN_PROGRESS\n");
+    }
+    
+    fclose(metadata_file);
+    
+    // Limpieza final
+    config_destroy(metadata);
+    list_destroy(current_blocks);
+    pthread_mutex_unlock(&storage->mutex);
+
+    log_info(logger, "TRUNCATE_FILE: %s:%s truncado exitosamente a %zu bytes",
+             filename, tag, new_size);
+
+    return 0;
+
+    cleanup_error:
+    config_destroy(metadata);
+    list_destroy(current_blocks);
+    pthread_mutex_unlock(&storage->mutex);
+    return -1;
+}
+
+void manejar_truncate_file(int socket_cliente) {
+    log_info(logger, "Manejando TRUNCATE_FILE");
+    
+    // Recibir filename
+    char* filename = recibir_string_del_worker(socket_cliente);
+    if (!filename) {
+        log_error(logger, "Error al recibir filename en TRUNCATE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    log_info(logger, "Filename recibido: %s", filename);
+    
+    // Recibir tag
+    char* tag = recibir_string_del_worker(socket_cliente);
+    if (!tag) {
+        free(filename);
+        log_error(logger, "Error al recibir tag en TRUNCATE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    log_info(logger, "Tag recibido: %s", tag);
+    log_info(logger, "TRUNCATE_FILE solicitado para: %s:%s", filename, tag);
+    
+    // Recibir nuevo tamaño
+    uint32_t size_network;
+    if (recv(socket_cliente, &size_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        free(filename);
+        free(tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    uint32_t new_size = ntohl(size_network);
+    
+    log_info(logger, "TRUNCATE_FILE recibido: %s:%s, nuevo tamaño: %u", filename, tag, new_size);
+    
+    // Llamar a la función storage_truncate_file
+    int result = storage_truncate_file(global_storage, filename, tag, new_size);
+    
+    if (result == 0) {
+        enviar_ok(socket_cliente);
+        log_info(logger, "TRUNCATE_FILE completado para: %s:%s", filename, tag);
+    } else {
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        log_error(logger, "TRUNCATE_FILE falló para: %s:%s", filename, tag);
+    }
+    
+    free(filename);
+    free(tag);
+}
+
 void manejar_read_page(int socket_cliente) {
     log_info(logger, "Manejando READ_PAGE");
     
@@ -1085,34 +1756,6 @@ void manejar_write_page(int socket_cliente) {
     log_info(logger, "WRITE_PAGE completado para: %s, página: %u", file_tag, pagina);
 }
 
-void manejar_truncate_file(int socket_cliente) {
-    log_info(logger, "Manejando TRUNCATE_FILE");
-    
-    // Recibir file_tag
-    char* file_tag = recibir_string_del_worker(socket_cliente);
-    if (!file_tag) {
-        log_error(logger, "Error al recibir file_tag en TRUNCATE");
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        return;
-    }
-    
-    // Recibir nuevo tamaño
-    uint32_t size_network;
-    if (recv(socket_cliente, &size_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-        free(file_tag);
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        return;
-    }
-    uint32_t new_size = ntohl(size_network);
-    
-    log_info(logger, "TRUNCATE_FILE recibido: %s, nuevo tamaño: %u", file_tag, new_size);
-    
-    enviar_ok(socket_cliente);
-    free(file_tag);
-    log_info(logger, "TRUNCATE_FILE completado para: %s", file_tag);
-}
 
 void manejar_delete_file(int socket_cliente) {
     log_info(logger, "Manejando DELETE_FILE");

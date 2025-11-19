@@ -158,6 +158,9 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     
     log_info(logger, "CREATE parseado: filename='%s', tag='%s'", filename, tag);
 
+    // DEBUG: Mostrar el valor de OP_CREATE que se enviará
+    log_info(logger, "Enviando OP_CREATE (valor: %d) al Storage", OP_CREATE);
+    
     // Enviar código de operación
     int cod_op = htonl(OP_CREATE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
@@ -170,15 +173,20 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     // Enviar tag
     enviar_string_storage(tag, socket_storage);
 
-    if (recibir_respuesta_storage_simple(logger, socket_storage))
+    // Esperar un momento para que el Storage procese
+    usleep(100000); // 100ms
+    
+    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    
+    if (resultado) {
         log_info(logger, "CREATE %s:%s exitoso", filename, tag);
-    else
+    } else {
         log_error(logger, "Fallo CREATE %s:%s", filename, tag);
+    }
     
     free(filename);
     free(tag);
 }
-
 
 static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);

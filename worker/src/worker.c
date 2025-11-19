@@ -392,7 +392,6 @@ void ejecutar_query(t_query* q) {
         ejecutar_instruccion(q->id, line);
         log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
 
-        // TODO: parsear y ejecutar realmente cada instrucción
     }
 
     free(line);
@@ -413,48 +412,97 @@ void finalizar_worker(void) {
     if (WORKER_ID) free(WORKER_ID);    
 }
 
-// Función para recibir respuesta simple del Storage (solo código OP_OK)
+// Función para recibir respuesta simple del Storage (OK/ERROR)
 bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
-    log_info(logger, "Esperando respuesta del Storage...");
+    int respuesta_network;
+    ssize_t bytes_recv = recv(socket, &respuesta_network, sizeof(int), MSG_WAITALL);
     
-    int cod_op_network;
-    ssize_t bytes = recv(socket, &cod_op_network, sizeof(int), MSG_WAITALL);
-    
-    if (bytes <= 0) {
-        log_error(logger, "Error al recibir respuesta del Storage: %s (bytes: %zd)", 
-                 strerror(errno), bytes);
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir respuesta del Storage: %zd bytes", bytes_recv);
         return false;
     }
     
-    int cod_op = ntohl(cod_op_network);
-    log_info(logger, "Respuesta recibida del Storage: código %d (OP_OK=%d)", 
-             cod_op, OP_OK);
+    // Convertir de network byte order a host byte order
+    int respuesta = ntohl(respuesta_network);
     
-    bool resultado = (cod_op == OP_OK);
+    log_info(logger, "Respuesta recibida del Storage: código %d (network: %d)", respuesta, respuesta_network);
     
-    if (resultado) {
-        log_info(logger, "Operación exitosa en Storage");
+    // Mostrar qué valor se está recibiendo
+    if (respuesta == OP_OK) {
+        log_info(logger, "Operación exitosa en Storage (OP_OK=%d)", OP_OK);
+        return true;
+    } else if (respuesta == OP_ERROR) {
+        log_error(logger, "Operación falló en Storage (OP_ERROR=%d)", OP_ERROR);
+        return false;
     } else {
-        log_error(logger, "Operación falló en Storage (código: %d)", cod_op);
+        log_error(logger, "Código de respuesta desconocido: %d (esperaba %d o %d)", 
+                 respuesta, OP_OK, OP_ERROR);
+        return false;
     }
-    
-    return resultado;
 }
 
 // Función para recibir página del Storage (para READ/WRITE)
 t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
-    void* buffer_data;
-    int cod_op = recibir_paquete_completo(logger, socket, &buffer_data);
+    // Primero recibir el código de operación
+    int cod_op_network;
+    ssize_t bytes_recv = recv(socket, &cod_op_network, sizeof(int), MSG_WAITALL);
     
-    if (cod_op != OP_OK || !buffer_data) {
-        if (buffer_data) free(buffer_data);
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir código OP del Storage");
         return NULL;
     }
     
-    // Crear estructura t_buffer para la página
-    t_buffer* buffer = malloc(sizeof(t_buffer));
-    buffer->size = BLOCK_SIZE_BYTES; // Las páginas siempre son del tamaño del bloque
-    buffer->stream = buffer_data;
+    // Convertir de network byte order
+    int cod_op = ntohl(cod_op_network);
+    log_info(logger, "Recibido cod_op: %d (network: %d)", cod_op, cod_op_network);
     
+    if (cod_op != OP_OK) {
+        log_error(logger, "Storage respondió con error: %d", cod_op);
+        return NULL;
+    }
+    
+    // Luego recibir el tamaño del buffer
+    uint32_t size_network;
+    bytes_recv = recv(socket, &size_network, sizeof(uint32_t), MSG_WAITALL);
+    
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir tamaño del buffer");
+        return NULL;
+    }
+    
+    // Convertir de network byte order
+    uint32_t size = ntohl(size_network);
+    log_info(logger, "Tamaño del buffer a recibir: %u bytes", size);
+    
+    if (size == 0 || size > 1000000) { // Límite razonable
+        log_error(logger, "Tamaño de buffer inválido: %u", size);
+        return NULL;
+    }
+    
+    // Recibir los datos
+    t_buffer* buffer = malloc(sizeof(t_buffer));
+    if (!buffer) {
+        log_error(logger, "Error al allocar buffer");
+        return NULL;
+    }
+    
+    buffer->size = size;
+    buffer->stream = malloc(size);
+    
+    if (!buffer->stream) {
+        log_error(logger, "Error al allocar stream del buffer");
+        free(buffer);
+        return NULL;
+    }
+    
+    bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir datos del buffer: %zd bytes de %u", bytes_recv, size);
+        free(buffer->stream);
+        free(buffer);
+        return NULL;
+    }
+    
+    log_info(logger, "Página recibida exitosamente: %u bytes", size);
     return buffer;
 }

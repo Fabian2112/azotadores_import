@@ -11,6 +11,9 @@ static size_t calculate_bitmap_size(size_t bits_count) {
 
 // Crea un nuevo bitmap
 bitmap_t* bitmap_create(const char* filename, size_t bits_count) {
+    
+    log_info(logger, "Creando bitmap con %zu bits", bits_count);
+    
     bitmap_t* bitmap = malloc(sizeof(bitmap_t));
     if (!bitmap) return NULL;
 
@@ -45,6 +48,8 @@ bitmap_t* bitmap_create(const char* filename, size_t bits_count) {
     bitmap->size = byte_size;
     bitmap->bits_count = bits_count;
     bitmap->fd = fd;
+
+    log_info(logger, "Bitmap creado exitosamente (%zu bytes en %s)", byte_size, filename);
 
     return bitmap;
 }
