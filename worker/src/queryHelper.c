@@ -108,10 +108,16 @@ void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socke
 static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_CREATE, logger);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación con conversión explícita
+    int cod_op = htonl(OP_CREATE);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar tamaño del string
+    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    // Enviar string
+    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "CREATE %s exitoso", file_tag);
@@ -123,11 +129,20 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
 
-    t_paquete* paquete = crear_paquete(OP_TRUNCATE, logger);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    agregar_a_paquete(paquete, &size, sizeof(uint32_t));
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_TRUNCATE);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar tamaño del string
+    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    // Enviar string
+    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+    
+    // Enviar nuevo tamaño
+    uint32_t size_network = htonl(size);
+    send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
 
     // CAMBIAR: Usar nueva función auxiliar
     if (recibir_respuesta_storage_simple(logger, socket_storage))
@@ -147,12 +162,20 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en WRITE (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
 
-        // Pido al Storage el contenido de esa pagina
-        t_paquete* paquete = crear_paquete(OP_READ, logger);
-        agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
-        agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
-        enviar_paquete(paquete, socket_storage);
-        eliminar_paquete(paquete);
+        // Enviar código de operación READ
+        int cod_op = htonl(OP_READ);
+        send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+        
+        // Enviar tamaño del string
+        uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+        send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        // Enviar string
+        send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+        
+        // Enviar número de página
+        uint32_t pagina_network = htonl(nro_pagina);
+        send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
 
         //función para recibir página
         t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
@@ -200,12 +223,20 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     if (!contenido) {
         log_info(logger, "PAGE FAULT en READ (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
 
-        // pido bloque al Storage
-        t_paquete* paquete = crear_paquete(OP_READ, logger);
-        agregar_a_paquete(paquete, file_tag, strlen(file_tag) + 1);
-        agregar_a_paquete(paquete, &nro_pagina, sizeof(uint32_t));
-        enviar_paquete(paquete, socket_storage);
-        eliminar_paquete(paquete);
+        // Enviar código de operación READ
+        int cod_op = htonl(OP_READ);
+        send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+        
+        // Enviar tamaño del string
+        uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+        send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        // Enviar string
+        send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+        
+        // Enviar número de página
+        uint32_t pagina_network = htonl(nro_pagina);
+        send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
 
         t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
         if (!resp_buffer) {
@@ -240,11 +271,19 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
 
-    t_paquete* paquete = crear_paquete(OP_TAG, logger);
-    agregar_a_paquete(paquete, origen, (int)strlen(origen) + 1);
-    agregar_a_paquete(paquete, destino, (int)strlen(destino) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_TAG);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar origen
+    uint32_t tam_origen = htonl((uint32_t)(strlen(origen) + 1));
+    send(socket_storage, &tam_origen, sizeof(uint32_t), MSG_NOSIGNAL);
+    send(socket_storage, origen, strlen(origen) + 1, MSG_NOSIGNAL);
+    
+    // Enviar destino
+    uint32_t tam_destino = htonl((uint32_t)(strlen(destino) + 1));
+    send(socket_storage, &tam_destino, sizeof(uint32_t), MSG_NOSIGNAL);
+    send(socket_storage, destino, strlen(destino) + 1, MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "TAG %s -> %s exitoso", origen, destino);
@@ -256,10 +295,16 @@ static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
 static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_COMMIT, logger);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_COMMIT);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar tamaño del string
+    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    // Enviar string
+    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "COMMIT %s exitoso", file_tag);
@@ -268,12 +313,18 @@ static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
 }
 
 static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
-     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
+    log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_FLUSH, logger);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_FLUSH);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar tamaño del string
+    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    // Enviar string
+    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "FLUSH %s exitoso", file_tag);
@@ -284,10 +335,16 @@ static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
 static void ejecutar_DELETE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
 
-    t_paquete* paquete = crear_paquete(OP_DELETE, logger);
-    agregar_a_paquete(paquete, file_tag, (int)strlen(file_tag) + 1);
-    enviar_paquete(paquete, socket_storage);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_DELETE);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    
+    // Enviar tamaño del string
+    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
+    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    // Enviar string
+    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_storage))
         log_info(logger, "DELETE %s exitoso", file_tag);
@@ -298,9 +355,9 @@ static void ejecutar_DELETE(uint32_t id, char* file_tag) {
 static void ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
 
-    t_paquete* paquete = crear_paquete(OP_END, logger);
-    enviar_paquete(paquete, socket_master);
-    eliminar_paquete(paquete);
+    // Enviar código de operación
+    int cod_op = htonl(OP_END);
+    send(socket_master, &cod_op, sizeof(int), MSG_NOSIGNAL);
 
     if (recibir_respuesta_storage_simple(logger, socket_master))
         log_info(logger, "END exitoso - fin de query %u", id);

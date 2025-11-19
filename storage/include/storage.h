@@ -10,6 +10,7 @@
 #define LOGICAL_BLOCKS_DIR "logical_blocks"
 #define PHYSICAL_BLOCKS_DIR "physical_blocks"
 #define FILES_DIR "files"
+#define BLOCK_SIZE_BYTES 4096
 
 typedef enum {
     WORK_IN_PROGRESS,
@@ -31,13 +32,18 @@ void storage_destroy(storage_t* storage);
 void iniciar_servidor_storage();
 void* atender_worker_storage(void* args);
 
-int storage_create_file(storage_t* storage, const char* filename, const char* tag);
-int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size);
-int storage_tag_file(storage_t* storage, const char* filename, const char* source_tag, const char* dest_tag);
-int storage_commit_tag(storage_t* storage, const char* filename, const char* tag);
-int storage_write_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, const void* data);
-int storage_read_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, void* buffer);
-int storage_delete_tag(storage_t* storage, const char* filename, const char* tag);
+char* recibir_string_del_worker(int socket);
+void enviar_ok(int socket);
+
+void manejar_create_file(int socket_cliente);
+void manejar_read_page(int socket_cliente);
+void manejar_write_page(int socket_cliente);
+void manejar_truncate_file(int socket_cliente);
+void manejar_delete_file(int socket_cliente);
+void manejar_tag_file(int socket_cliente);
+void manejar_commit_file(int socket_cliente);
+void manejar_flush_file(int socket_cliente);
+
 
 // Funciones auxiliares
 int initialize_fresh_storage(storage_t* storage);

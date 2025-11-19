@@ -363,7 +363,55 @@ void* atender_worker_storage(void* args) {
                 }
                 break;
             }
+
+            case OP_CREATE: {
+                log_info(logger, "Worker %d solicitó OP_CREATE", worker->worker_id);
+                manejar_create_file(worker->socket_worker);
+                break;
+            }
             
+            case OP_WRITE: {
+                log_info(logger, "Worker %d solicitó OP_WRITE", worker->worker_id);
+                manejar_write_page(worker->socket_worker);
+                break;
+            }
+            
+            case OP_READ: {
+                log_info(logger, "Worker %d solicitó OP_READ", worker->worker_id);
+                manejar_read_page(worker->socket_worker);
+                break;
+            }
+            
+            case OP_TRUNCATE: {
+                log_info(logger, "Worker %d solicitó OP_TRUNCATE", worker->worker_id);
+                manejar_truncate_file(worker->socket_worker);
+                break;
+            }
+            
+            case OP_DELETE: {
+                log_info(logger, "Worker %d solicitó OP_DELETE", worker->worker_id);
+                manejar_delete_file(worker->socket_worker);
+                break;
+            }
+            
+            case OP_TAG: {
+                log_info(logger, "Worker %d solicitó TAG", worker->worker_id);
+                manejar_tag_file(worker->socket_worker);
+                break;
+            }
+            
+            case OP_COMMIT: {
+                log_info(logger, "Worker %d solicitó COMMIT", worker->worker_id);
+                manejar_commit_file(worker->socket_worker);
+                break;
+            }
+
+            case OP_FLUSH: {
+                log_info(logger, "Worker %d solicitó FLUSH", worker->worker_id);
+                manejar_flush_file(worker->socket_worker);
+                break;
+            }
+
             default:
                 log_warning(logger, "Código de operación desconocido del Worker %d: %d", 
                            worker->worker_id, cod_op);
@@ -380,9 +428,6 @@ void* atender_worker_storage(void* args) {
     
     log_info(logger, "## Worker desconectado | Worker ID: %d | Workers restantes: %d",
              worker->worker_id, cantidad_workers);
-    
-    printf("Worker %d desconectado - Workers restantes: %d\n", 
-           worker->worker_id, cantidad_workers);
     
     close(worker->socket_worker);
     free(worker);
@@ -560,4 +605,246 @@ void storage_destroy(storage_t* storage) {
     if (logger) {
         log_destroy(logger);
     }
+}
+
+// Función auxiliar para recibir strings del Worker
+char* recibir_string_del_worker(int socket) {
+    // Primero recibir el tamaño
+    uint32_t size_network;
+    if (recv(socket, &size_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        return NULL;
+    }
+    uint32_t size = ntohl(size_network);
+    
+    // Recibir el string
+    char* str = malloc(size);
+    if (recv(socket, str, size, MSG_WAITALL) <= 0) {
+        free(str);
+        return NULL;
+    }
+    
+    return str;
+}
+
+
+// Función auxiliar para enviar respuesta OK
+void enviar_ok(int socket) {
+    int respuesta = htonl(OP_OK);
+    send(socket, &respuesta, sizeof(int), MSG_NOSIGNAL);
+}
+
+
+void manejar_create_file(int socket_cliente) {
+    log_info(logger, "Manejando CREATE_FILE");
+    
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en CREATE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "CREATE_FILE recibido para: %s", file_tag);
+    
+    // TODO: Implementar lógica real de creación de archivo
+    // Por ahora solo confirmamos
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    log_info(logger, "CREATE_FILE completado para: %s", file_tag);
+}
+
+void manejar_read_page(int socket_cliente) {
+    log_info(logger, "Manejando READ_PAGE");
+    
+    // Recibir file_tag
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en READ");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    // Recibir número de página
+    uint32_t pagina_network;
+    if (recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        free(file_tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    uint32_t pagina = ntohl(pagina_network);
+    
+    log_info(logger, "READ_PAGE solicitado: %s, página: %u", file_tag, pagina);
+    
+    // Enviar respuesta OK
+    enviar_ok(socket_cliente);
+    
+    // Enviar datos dummy (para testing)
+    void* dummy_data = calloc(1, BLOCK_SIZE_BYTES);
+    // Llenar con algún patrón para debug
+    memset(dummy_data, 0xAA, BLOCK_SIZE_BYTES); // Patrón visible
+    send(socket_cliente, dummy_data, BLOCK_SIZE_BYTES, MSG_NOSIGNAL);
+    free(dummy_data);
+    
+    free(file_tag);
+    log_info(logger, "READ_PAGE completado para: %s, página: %u", file_tag, pagina);
+}
+
+void manejar_write_page(int socket_cliente) {
+    log_info(logger, "Manejando WRITE_PAGE");
+    
+    // Recibir file_tag
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en WRITE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    // Recibir número de página
+    uint32_t pagina_network;
+    if (recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        free(file_tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    uint32_t pagina = ntohl(pagina_network);
+    
+    // Recibir datos
+    void* data = malloc(BLOCK_SIZE_BYTES);
+    if (recv(socket_cliente, data, BLOCK_SIZE_BYTES, MSG_WAITALL) <= 0) {
+        free(file_tag);
+        free(data);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "WRITE_PAGE recibido: %s, página: %u, datos recibidos", file_tag, pagina);
+    
+    // TODO: Implementar lógica real de escritura
+    // Por ahora solo confirmamos
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    free(data);
+    log_info(logger, "WRITE_PAGE completado para: %s, página: %u", file_tag, pagina);
+}
+
+void manejar_truncate_file(int socket_cliente) {
+    log_info(logger, "Manejando TRUNCATE_FILE");
+    
+    // Recibir file_tag
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en TRUNCATE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    // Recibir nuevo tamaño
+    uint32_t size_network;
+    if (recv(socket_cliente, &size_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+        free(file_tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    uint32_t new_size = ntohl(size_network);
+    
+    log_info(logger, "TRUNCATE_FILE recibido: %s, nuevo tamaño: %u", file_tag, new_size);
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    log_info(logger, "TRUNCATE_FILE completado para: %s", file_tag);
+}
+
+void manejar_delete_file(int socket_cliente) {
+    log_info(logger, "Manejando DELETE_FILE");
+    
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en DELETE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "DELETE_FILE recibido para: %s", file_tag);
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    log_info(logger, "DELETE_FILE completado para: %s", file_tag);
+}
+
+void manejar_tag_file(int socket_cliente) {
+    log_info(logger, "Manejando TAG_FILE");
+    
+    // Recibir origen
+    char* origen = recibir_string_del_worker(socket_cliente);
+    if (!origen) {
+        log_error(logger, "Error al recibir origen en TAG");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    // Recibir destino
+    char* destino = recibir_string_del_worker(socket_cliente);
+    if (!destino) {
+        free(origen);
+        log_error(logger, "Error al recibir destino en TAG");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "TAG_FILE recibido: %s -> %s", origen, destino);
+    
+    enviar_ok(socket_cliente);
+    free(origen);
+    free(destino);
+    log_info(logger, "TAG_FILE completado: %s -> %s", origen, destino);
+}
+
+void manejar_commit_file(int socket_cliente) {
+    log_info(logger, "Manejando COMMIT_FILE");
+    
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en COMMIT");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "COMMIT_FILE recibido para: %s", file_tag);
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    log_info(logger, "COMMIT_FILE completado para: %s", file_tag);
+}
+
+void manejar_flush_file(int socket_cliente) {
+    log_info(logger, "Manejando FLUSH_FILE");
+    
+    char* file_tag = recibir_string_del_worker(socket_cliente);
+    if (!file_tag) {
+        log_error(logger, "Error al recibir file_tag en FLUSH");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+    
+    log_info(logger, "FLUSH_FILE recibido para: %s", file_tag);
+    
+    enviar_ok(socket_cliente);
+    free(file_tag);
+    log_info(logger, "FLUSH_FILE completado para: %s", file_tag);
 }

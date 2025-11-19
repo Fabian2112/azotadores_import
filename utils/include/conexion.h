@@ -156,6 +156,27 @@ typedef struct {
 // Códigos de operación para mensajes
 typedef enum
 {
+    //Handshakes
+    GET_BLOCK_SIZE = 100,
+    BLOCK_SIZE = 101,
+    HANDSHAKE_WORKER = 102,
+    CONFIRMATION = 103,
+
+    //Operaciones Archivos
+    OP_CREATE = 200,
+    OP_READ = 201, 
+    OP_WRITE = 202,
+    OP_TRUNCATE = 203,
+    OP_DELETE = 204,
+    OP_TAG = 205,
+    OP_COMMIT = 206,
+    OP_FLUSH = 207,
+    OP_END = 208,
+
+    //Respuestas
+    OP_OK=1,
+    OP_ERROR=0,
+
     MENSAJE,
     PAQUETE,
     MENSAJE_LECTURA,
@@ -176,10 +197,6 @@ typedef enum
     SYSCALL_ERROR,
     SYSCALL_OK,
     ERROR_EJECUCION,
-    GET_BLOCK_SIZE = 100,
-    BLOCK_SIZE = 101,
-    HANDSHAKE_WORKER = 102,
-    CONFIRMATION = 103,
     ASSIGN_QUERY = 104
 }op_code;
 
