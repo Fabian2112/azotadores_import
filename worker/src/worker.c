@@ -421,6 +421,13 @@ bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
         log_error(logger, "Error al recibir respuesta del Storage: %zd bytes", bytes_recv);
         return false;
     }
+
+    // Asegurar que recibimos exactamente 4 bytes
+    if (bytes_recv != sizeof(int)) {
+        log_error(logger, "Respuesta incompleta: recibidos %zd bytes de %zu", 
+                 bytes_recv, sizeof(int));
+        return false;
+    }
     
     // Convertir de network byte order a host byte order
     int respuesta = ntohl(respuesta_network);

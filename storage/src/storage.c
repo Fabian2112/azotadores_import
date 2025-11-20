@@ -1648,13 +1648,26 @@ void manejar_truncate_file(int socket_cliente) {
     
     // Recibir nuevo tamaño
     uint32_t size_network;
-    if (recv(socket_cliente, &size_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
+    ssize_t bytes_recv = recv(socket_cliente, &size_network, sizeof(uint32_t), MSG_WAITALL);
+    if (bytes_recv <= 0) {
         free(filename);
         free(tag);
+        log_error(logger, "Error recibiendo tamaño en TRUNCATE: %zd bytes", bytes_recv);
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+
+    if (bytes_recv != sizeof(uint32_t)) {
+        free(filename);
+        free(tag);
+        log_error(logger, "Tamaño incompleto en TRUNCATE: %zd de %zu bytes", 
+                 bytes_recv, sizeof(uint32_t));
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
     uint32_t new_size = ntohl(size_network);
     
     log_info(logger, "TRUNCATE_FILE recibido: %s:%s, nuevo tamaño: %u", filename, tag, new_size);
@@ -1673,6 +1686,8 @@ void manejar_truncate_file(int socket_cliente) {
     
     free(filename);
     free(tag);
+
+    log_info(logger, "TRUNCATE_FILE - Procesamiento completamente finalizado");
 }
 
 void manejar_read_page(int socket_cliente) {

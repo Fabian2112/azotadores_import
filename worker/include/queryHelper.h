@@ -3,17 +3,6 @@
 
 #include "worker.h"
 
-// Códigos de operación para Storage
-#define OP_CREATE   200
-#define OP_TRUNCATE 201
-#define OP_WRITE    202
-#define OP_READ     203
-#define OP_TAG      204
-#define OP_COMMIT   205
-#define OP_FLUSH    206
-#define OP_DELETE   207
-#define OP_END      208
-#define OP_OK       209
 
 // Tipos de instrucciones (renombrado para evitar conflicto)
 typedef enum {

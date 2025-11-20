@@ -158,7 +158,7 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     
     log_info(logger, "CREATE parseado: filename='%s', tag='%s'", filename, tag);
 
-    // DEBUG: Mostrar el valor de OP_CREATE que se enviará
+    // Mostrar el valor de OP_CREATE que se enviará
     log_info(logger, "Enviando OP_CREATE (valor: %d) al Storage", OP_CREATE);
     
     // Enviar código de operación
@@ -192,26 +192,58 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
 
+    // Parsear file_tag en filename y tag
+    char* filename;
+    char* tag;
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
+
+    // VERIFICAR que el socket esté listo
+    if (socket_storage < 0) {
+        log_error(logger, "Socket de storage inválido");
+        free(filename);
+        free(tag);
+        return;
+    }
+
+    log_info(logger, "DEBUG: OP_TRUNCATE tiene valor: %d", OP_TRUNCATE);
+
     // Enviar código de operación
     int cod_op = htonl(OP_TRUNCATE);
+     log_info(logger, "DEBUG: Enviando código: %d (network: %d)", OP_TRUNCATE, cod_op);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+
+    log_info(logger, "Enviando TRUNCATE para %s:%s al Storage", filename, tag);
     
-    // Enviar tamaño del string
-    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
-    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
+    // Enviar filename
+    enviar_string_storage(filename, socket_storage);
     
-    // Enviar string
-    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+    // Enviar tag
+    enviar_string_storage(tag, socket_storage);
     
     // Enviar nuevo tamaño
     uint32_t size_network = htonl(size);
-    send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t)) {
+        log_error(logger, "Error enviando tamaño en TRUNCATE");
+        free(filename);
+        free(tag);
+        return;
+    }
+    
+    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    
+    if (resultado) {
+        log_info(logger, "TRUNCATE %s:%s exitoso", filename, tag);
+    } else {
+        log_error(logger, "Fallo TRUNCATE %s:%s", filename, tag);
+    }
+    
+    free(filename);
+    free(tag);
 
-    // CAMBIAR: Usar nueva función auxiliar
-    if (recibir_respuesta_storage_simple(logger, socket_storage))
-        log_info(logger, "TRUNCATE %s exitoso", file_tag);
-    else
-        log_error(logger, "Fallo TRUNCATE %s", file_tag);
+    //Pequeña pausa para asegurar procesamiento completo
+    usleep(50000); // 50ms adicionales
 }
 
 static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
