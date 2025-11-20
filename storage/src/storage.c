@@ -1940,27 +1940,149 @@ void manejar_write_page(int socket_cliente) {
 }
 
 
+int storage_flush_file(storage_t* storage, const char* filename, const char* tag) {
+    pthread_mutex_lock(&storage->mutex);
+    apply_operation_delay(storage);
+    
+    log_info(logger, "FLUSH: Sincronizando %s:%s", filename, tag);
+    
+    // 1. Verificar que el archivo existe
+    char metadata_path[MAX_PATH_LENGTH];
+    safe_path_join(
+        metadata_path, sizeof(metadata_path),
+        "%s/%s/%s/%s/%s",
+        storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME
+    );
+    
+    if (access(metadata_path, F_OK) != 0) {
+        log_error(logger, "FLUSH: Archivo %s:%s no existe", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // 2. Sincronizar metadatos actualizados
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        log_error(logger, "FLUSH: Error al cargar metadata de %s:%s", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // Verificar si hay cambios pendientes en metadatos (como tamaño)
+    size_t current_size = config_get_int_value(metadata, "TAMAÑO");
+    t_list* blocks = get_file_blocks(storage, filename, tag);
+    size_t calculated_size = list_size(blocks) * storage->block_size;
+    
+    // Si el tamaño calculado difiere del guardado, actualizar
+    if (current_size != calculated_size) {
+        log_info(logger, "FLUSH: Actualizando tamaño de %zu a %zu", current_size, calculated_size);
+        config_set_value(metadata, "TAMAÑO", string_itoa(calculated_size));
+        
+        // Actualizar lista de bloques si es necesario
+        char blocks_str[4096] = "[";
+        for (int i = 0; i < list_size(blocks); i++) {
+            char num[20];
+            snprintf(num, sizeof(num), "%d", (int)(long)list_get(blocks, i));
+            strcat(blocks_str, num);
+            if (i < list_size(blocks) - 1) strcat(blocks_str, ",");
+        }
+        strcat(blocks_str, "]");
+        
+        config_set_value(metadata, "BLOCKS", blocks_str);
+    }
+    
+    // Guardar metadatos actualizados
+    if (!config_save(metadata)) {
+        log_error(logger, "FLUSH: Error al guardar metadatos de %s:%s", filename, tag);
+        config_destroy(metadata);
+        list_destroy(blocks);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    config_destroy(metadata);
+    
+    // 3. Forzar persistencia de todos los bloques (fsync)
+    for (int i = 0; i < list_size(blocks); i++) {
+        int physical_block = (int)(long)list_get(blocks, i);
+        char* block_path = get_physical_block_path(storage, physical_block);
+        
+        if (block_path) {
+            // Abrir y hacer fsync para forzar escritura a disco
+            int fd = open(block_path, O_RDONLY);
+            if (fd != -1) {
+                fsync(fd);  // Forzar escritura a disco
+                close(fd);
+            }
+            free(block_path);
+        }
+        
+        // Aplicar delay por acceso a bloque
+        apply_block_access_delay(storage, 1);
+    }
+    
+    list_destroy(blocks);
+    
+    // 4. Forzar persistencia de metadatos también
+    int metadata_fd = open(metadata_path, O_RDONLY);
+    if (metadata_fd != -1) {
+        fsync(metadata_fd);
+        close(metadata_fd);
+    }
+    
+    log_info(logger, "FLUSH: Sincronización completada para %s:%s", filename, tag);
+    
+    pthread_mutex_unlock(&storage->mutex);
+    return 0;
+}
+
 void manejar_flush_file(int socket_cliente) {
     log_info(logger, "Manejando FLUSH_FILE");
     
-    char* file_tag = recibir_string_del_worker(socket_cliente);
-    if (!file_tag) {
-        log_error(logger, "Error al recibir file_tag en FLUSH");
+    // Recibir filename (mismo patrón que WRITE_PAGE)
+    char* filename = recibir_string_del_worker(socket_cliente);
+    if (!filename) {
+        log_error(logger, "Error al recibir filename en FLUSH_FILE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+
+    log_info(logger, "FLUSH_FILE - Filename recibido: %s", filename);
     
-    log_info(logger, "FLUSH_FILE recibido para: %s", file_tag);
+    // Recibir tag (mismo patrón que WRITE_PAGE)
+    char* tag = recibir_string_del_worker(socket_cliente);
+    if (!tag) {
+        free(filename);
+        log_error(logger, "Error al recibir tag en FLUSH_FILE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    log_info(logger, "FLUSH_FILE - Tag recibido: %s", tag);
+    log_info(logger, "FLUSH_FILE recibido para: %s:%s", filename, tag);
     
-    enviar_ok(socket_cliente);
-    free(file_tag);
-    log_info(logger, "FLUSH_FILE completado para: %s", file_tag);
+    // Llamar a la función storage_flush_file (mismo patrón que WRITE_PAGE)
+    int result = storage_flush_file(global_storage, filename, tag);
+    
+    if (result == 0) {
+        enviar_ok(socket_cliente);
+        log_info(logger, "FLUSH_FILE completado para: %s:%s", filename, tag);
+    } else {
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        log_error(logger, "FLUSH_FILE falló para: %s:%s", filename, tag);
+    }
+    
+    free(filename);
+    free(tag);
+
+    log_info(logger, "FLUSH_FILE - Procesamiento completamente finalizado");
 }
 
 
 // Función para calcular hash de un bloque (para deduplicación)
-
 unsigned char* calculate_block_hash(const void* data, size_t size, unsigned char* hash_out) {
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
     if (!ctx) return NULL;
@@ -1978,7 +2100,6 @@ error:
     EVP_MD_CTX_free(ctx);
     return NULL;
 }
-
 
 // Función para buscar bloque por hash (deduplicación)
 int find_block_by_hash(storage_t* storage, const char* hash) {
@@ -2108,7 +2229,6 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
             
             // Liberar bloque actual si no es referenciado por otros
             bool referenced = false;
-            // TODO: Implementar verificación de referencias múltiples
             
             if (!referenced) {
                 free_physical_block(storage, current_block);
@@ -2623,7 +2743,6 @@ void manejar_delete_file(int socket_cliente) {
     free(file_tag);
     log_info(logger, "DELETE_FILE completado para: %s", file_tag);
 }
-
 
 
 // FUNCIONES AUXILIARES PARA DELAY
