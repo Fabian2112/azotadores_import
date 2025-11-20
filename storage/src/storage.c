@@ -2039,7 +2039,7 @@ int storage_flush_file(storage_t* storage, const char* filename, const char* tag
 void manejar_flush_file(int socket_cliente) {
     log_info(logger, "Manejando FLUSH_FILE");
     
-    // Recibir filename (mismo patrón que WRITE_PAGE)
+    // Recibir filename
     char* filename = recibir_string_del_worker(socket_cliente);
     if (!filename) {
         log_error(logger, "Error al recibir filename en FLUSH_FILE");
@@ -2050,7 +2050,7 @@ void manejar_flush_file(int socket_cliente) {
 
     log_info(logger, "FLUSH_FILE - Filename recibido: %s", filename);
     
-    // Recibir tag (mismo patrón que WRITE_PAGE)
+    // Recibir tag
     char* tag = recibir_string_del_worker(socket_cliente);
     if (!tag) {
         free(filename);
@@ -2063,7 +2063,7 @@ void manejar_flush_file(int socket_cliente) {
     log_info(logger, "FLUSH_FILE - Tag recibido: %s", tag);
     log_info(logger, "FLUSH_FILE recibido para: %s:%s", filename, tag);
     
-    // Llamar a la función storage_flush_file (mismo patrón que WRITE_PAGE)
+    // Llamar a la función storage_flush_file
     int result = storage_flush_file(global_storage, filename, tag);
     
     if (result == 0) {
@@ -2127,7 +2127,7 @@ int find_block_by_hash(storage_t* storage, const char* hash) {
             fread(data, storage->block_size, 1, file);
             fclose(file);
 
-            // CALCULAR HASH (nuevo API) 
+            // CALCULAR HASH
             unsigned char hash_bin[SHA256_DIGEST_LENGTH];    // buffer binario
             if (!calculate_block_hash(data, storage->block_size, hash_bin)) {
                 free(data);
@@ -2218,42 +2218,44 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
 
     free(data);
     free(block_path);
-
         
-        // Buscar si existe un bloque con el mismo hash
-        int existing_block = find_block_by_hash(storage, current_hash);
+    // Buscar si existe un bloque con el mismo hash
+    int existing_block = find_block_by_hash(storage, current_hash);
         
-        if (existing_block != -1 && existing_block != current_block) {
-            // Encontramos un bloque duplicado, usar el existente
-            log_info(logger, "COMMIT_TAG: Bloque %d duplicado, usando %d", current_block, existing_block);
-            
-            // Liberar bloque actual si no es referenciado por otros
-            bool referenced = false;
-            
-            if (!referenced) {
-                free_physical_block(storage, current_block);
-            }
-            
-            // Actualizar bloque lógico para que apunte al bloque existente
-            list_replace(blocks, i, (void*)(long)existing_block);
-            
-            // Actualizar hard link
-            char* physical_path = get_physical_block_path(storage, existing_block);
-            char* logical_path = get_logical_block_path(storage, filename, tag, i);
-            
-            unlink(logical_path); // Eliminar link anterior
-            link(physical_path, logical_path); // Crear nuevo link
-            
-            free(physical_path);
-            free(logical_path);
-        } else {
-            // Agregar hash al índice si no existe
-            char block_name[20];
-            snprintf(block_name, sizeof(block_name), "block%04d", current_block);
-            config_set_value(storage->blocks_hash_index, current_hash, block_name);
+    if (existing_block != -1 && existing_block != current_block) {
+        // Encontramos un bloque duplicado, usar el existente
+        log_info(logger, "COMMIT_TAG: Bloque %d duplicado, usando %d", current_block, existing_block);
+        
+        // Verificar si el bloque actual es referenciado por otros archivos
+        bool referenced = false;
+        
+        // Liberar bloque actual si no es referenciado por otros
+        if (!referenced) {
+            free_physical_block(storage, current_block);
         }
         
-        free(current_hash);
+        // Actualizar bloque lógico para que apunte al bloque existente
+        list_replace(blocks, i, (void*)(long)existing_block);
+        
+        // Actualizar hard link
+        char* physical_path = get_physical_block_path(storage, existing_block);
+        char* logical_path = get_logical_block_path(storage, filename, tag, i);
+        
+        if (physical_path && logical_path) {
+            unlink(logical_path); // Eliminar link anterior
+            link(physical_path, logical_path); // Crear nuevo link
+        }
+        
+        free(physical_path);
+        free(logical_path);
+    } else {
+        // Agregar hash al índice si no existe
+        char block_name[20];
+        snprintf(block_name, sizeof(block_name), "block%04d", current_block);
+        //config_set_value(storage->blocks_hash_index, current_hash, block_name);
+    }
+    
+    free(current_hash);
     }
     
     // Actualizar metadata con nueva lista de bloques y estado COMMITED
@@ -2269,18 +2271,14 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
     
     config_set_value(metadata, "BLOCKS", new_blocks_str);
     config_set_value(metadata, "ESTADO", "COMMITED");
-    config_save(metadata);
     
-    // Guardar índice de hashes
-    char hash_index_path[MAX_PATH_LENGTH];
-    safe_path_join(
-    hash_index_path, sizeof(hash_index_path),
-    "%s/blocks_hash_index.config",
-    storage->root_path
-    );
-    
-    // config_save_in_file(storage->blocks_hash_index, hash_index_path);
-    config_save(storage->blocks_hash_index);
+    if (!config_save(metadata)) {
+        log_error(logger, "COMMIT_TAG: Error al guardar metadata de %s:%s", filename, tag);
+        config_destroy(metadata);
+        list_destroy(blocks);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
     
     list_destroy(blocks);
     config_destroy(metadata);
@@ -2294,19 +2292,46 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
 void manejar_commit_file(int socket_cliente) {
     log_info(logger, "Manejando COMMIT_FILE");
     
-    char* file_tag = recibir_string_del_worker(socket_cliente);
-    if (!file_tag) {
-        log_error(logger, "Error al recibir file_tag en COMMIT");
+    // Recibir filename
+    char* filename = recibir_string_del_worker(socket_cliente);
+    if (!filename) {
+        log_error(logger, "Error al recibir filename en COMMIT_FILE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+
+    log_info(logger, "COMMIT_FILE - Filename recibido: %s", filename);
     
-    log_info(logger, "COMMIT_FILE recibido para: %s", file_tag);
+    // Recibir tag
+    char* tag = recibir_string_del_worker(socket_cliente);
+    if (!tag) {
+        free(filename);
+        log_error(logger, "Error al recibir tag en COMMIT_FILE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    log_info(logger, "COMMIT_FILE - Tag recibido: %s", tag);
+    log_info(logger, "COMMIT_FILE recibido para: %s:%s", filename, tag);
     
-    enviar_ok(socket_cliente);
-    free(file_tag);
-    log_info(logger, "COMMIT_FILE completado para: %s", file_tag);
+    // Llamar a la función storage_commit_tag
+    int result = storage_commit_tag(global_storage, filename, tag);
+    
+    if (result == 0) {
+        enviar_ok(socket_cliente);
+        log_info(logger, "COMMIT_FILE completado para: %s:%s", filename, tag);
+    } else {
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        log_error(logger, "COMMIT_FILE falló para: %s:%s", filename, tag);
+    }
+    
+    free(filename);
+    free(tag);
+
+    log_info(logger, "COMMIT_FILE - Procesamiento completamente finalizado");
 }
 
 

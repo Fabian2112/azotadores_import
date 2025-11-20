@@ -413,21 +413,38 @@ static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
 static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
 
+    // Parsear file_tag en filename y tag
+    char* filename;
+    char* tag;
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "COMMIT parseado: filename='%s', tag='%s'", filename, tag);
+
     // Enviar código de operación
     int cod_op = htonl(OP_COMMIT);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
-    
-    // Enviar tamaño del string
-    uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
-    send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
-    
-    // Enviar string
-    send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
 
-    if (recibir_respuesta_storage_simple(logger, socket_storage))
-        log_info(logger, "COMMIT %s exitoso", file_tag);
-    else
-        log_error(logger, "Fallo COMMIT %s", file_tag);
+    log_info(logger, "Enviando COMMIT para %s:%s al Storage", filename, tag);
+    
+    // Enviar filename
+    enviar_string_storage(filename, socket_storage);
+    
+    // Enviar tag
+    enviar_string_storage(tag, socket_storage);
+
+    // Esperar un momento para que el Storage procese
+    usleep(100000); // 100ms
+    
+    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    
+    if (resultado) {
+        log_info(logger, "COMMIT %s:%s exitoso", filename, tag);
+    } else {
+        log_error(logger, "Fallo COMMIT %s:%s", filename, tag);
+    }
+    
+    free(filename);
+    free(tag);
 }
 
 static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
