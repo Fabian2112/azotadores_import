@@ -39,11 +39,15 @@
 #include <arpa/inet.h>
 #include <linux/limits.h>
 
+#include <openssl/evp.h>
+#include <openssl/sha.h>
+#include <commons/bitarray.h>  // Para bitarray functions
+
 
 // Constantes que podrían usar otros módulos
 #define OK 0
 #define ERROR -1
-#define MAX_PATH_LENGTH 4096
+#define MAX_PATH_LENGTH 8192
 
 #define PORT 4444
 #define MAX_CLIENTS 10

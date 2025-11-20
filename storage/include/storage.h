@@ -35,10 +35,14 @@ void* atender_worker_storage(void* args);
 char* recibir_string_del_worker(int socket);
 void enviar_ok(int socket);
 
+int allocate_physical_block(storage_t* storage);
+void free_physical_block(storage_t* storage, int block_num);
+char* get_physical_block_path(storage_t* storage, int block_num);
+unsigned char* calculate_block_hash(const void* data, size_t size, unsigned char* hash_out);
+int find_block_by_hash(storage_t* storage, const char* hash);
+
 int create_file_structure(storage_t* storage, const char* filename, const char* tag);
-
 int storage_create_file(storage_t* storage, const char* filename, const char* tag);
-
 
 void manejar_create_file(int socket_cliente);
 void manejar_read_page(int socket_cliente);
