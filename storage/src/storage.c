@@ -254,23 +254,73 @@ void iniciar_servidor_storage() {
                 strcpy(cliente_ip, "IP desconocida");
             }
             
-            log_info(logger, "## Se conecta un Worker desde %s - Socket: %d", 
-                     cliente_ip, socket_cliente);
+            log_info(logger, "## Se conecta un Worker desde %s - Socket: %d", cliente_ip, socket_cliente);
             
-            // Crear y agregar worker
+            // Recibir ID del Worker inmediatamente después del handshake
+            char* worker_id_recibido = NULL;
+            int worker_id_numerico = contador_worker_id_storage; // Valor por defecto
+            
+            if (cod_op == GET_BLOCK_SIZE) {
+                // Recibir ID del Worker
+                uint32_t tam_id_network;
+                bytes = recv(socket_cliente, &tam_id_network, sizeof(uint32_t), MSG_WAITALL);
+                
+                if (bytes > 0) {
+                    uint32_t tam_id = ntohl(tam_id_network);
+                    
+                    if (tam_id > 0 && tam_id < 1024) {
+                        worker_id_recibido = malloc(tam_id);
+                        bytes = recv(socket_cliente, worker_id_recibido, tam_id, MSG_WAITALL);
+                        
+                        if (bytes > 0) {
+                            // Asegurar terminación NULL
+                            if (worker_id_recibido[tam_id - 1] != '\0') {
+                                char* temp = realloc(worker_id_recibido, tam_id + 1);
+                                if (temp) {
+                                    worker_id_recibido = temp;
+                                    worker_id_recibido[tam_id] = '\0';
+                                }
+                            }
+                            
+                            // Convertir a numérico
+                            worker_id_numerico = atoi(worker_id_recibido);
+                            if (worker_id_numerico <= 0) {
+                                worker_id_numerico = contador_worker_id_storage;
+                            }
+                            
+                            log_info(logger, "Worker identificado con ID: %s (numérico: %d)", 
+                                     worker_id_recibido, worker_id_numerico);
+                        }
+                    }
+                }
+            }
+
+            // Crear y agregar worker CON EL ID RECIBIDO
             pthread_mutex_lock(&mutex_workers_storage);
-            
+
             t_worker_storage* worker = malloc(sizeof(t_worker_storage));
-            worker->worker_id = contador_worker_id_storage++;
+
+            // ASIGNAR DIRECTAMENTE EL ID RECIBIDO
+            worker->worker_id = worker_id_numerico;
             worker->socket_worker = socket_cliente;
             worker->conectado = true;
-            
+
             list_add(lista_workers_storage, worker);
+
+            // ACTUALIZAR CONTADOR GLOBAL
+            if (worker_id_numerico >= contador_worker_id_storage) {
+                contador_worker_id_storage = worker_id_numerico + 1;
+            } else {
+                // Si el ID recibido es menor, incrementar contador normalmente
+                contador_worker_id_storage++;
+            }
+
             int cantidad_workers = list_size(lista_workers_storage);
-            
+
             pthread_mutex_unlock(&mutex_workers_storage);
-            
-            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d", worker->worker_id, cantidad_workers);
+
+            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d", 
+         worker->worker_id, cantidad_workers);
 
             // Si el Worker envió GET_BLOCK_SIZE, responder inmediatamente
             if (cod_op == GET_BLOCK_SIZE) {
@@ -287,7 +337,12 @@ void iniciar_servidor_storage() {
                 
                 log_info(logger, "BLOCK_SIZE enviado al Worker %d", worker->worker_id);
             }
-                   
+            
+            // Liberar memoria del ID
+            if (worker_id_recibido != NULL) {
+                free(worker_id_recibido);
+            }
+
             // Crear hilo para atender al worker
             pthread_t hilo_worker;
             pthread_create(&hilo_worker, NULL, atender_worker_storage, worker);

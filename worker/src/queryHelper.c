@@ -88,7 +88,14 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* datos, uint32
         log_error(logger, "No hay conexión con el Master");
         return;
     }
+
+    // Validar parámetros
+    if (datos == NULL || size == 0) {
+        log_error(logger, "Datos inválidos para enviar READ");
+        return;
+    }
     
+    // Crear paquete con RESULTADO_READ
     t_paquete* paquete = crear_paquete(RESULTADO_READ, logger);
     
     if (paquete == NULL) {
@@ -96,10 +103,21 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* datos, uint32
         return;
     }
     
-    // Agregar query_id, tamaño y datos
+    // Agregar query_id (4 bytes)
     agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
+    log_debug(logger, "Query ID agregado: %u", query_id);
+    
+    // Agregar tamaño (4 bytes)
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
+    log_debug(logger, "Tamaño agregado: %u", size);
+    
+    // Agregar datos (size bytes)
     agregar_a_paquete(paquete, (void*)datos, size);
+    log_debug(logger, "Datos agregados: %u bytes", size);
+    
+    // LOG DETALLADO DEL PAQUETE ANTES DE ENVIAR
+    log_info(logger, "Paquete READ preparado: cod_op=%d, buffer_size=%u, query_id=%u, data_size=%u", 
+             RESULTADO_READ, paquete->buffer->size, query_id, size);
     
     // Enviar paquete al Master
     enviar_paquete(paquete, socket_master);

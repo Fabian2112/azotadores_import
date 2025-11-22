@@ -1,8 +1,8 @@
 
-#include "queryHelper.h"  // Para ejecutar_instruccion
-#include "memoryHelper.h" // Para memory_init
+#include "queryHelper.h"
+#include "memoryHelper.h"
 
-// Variables GLOBALES
+// VARIABLES GLOBALES
 t_log* logger = NULL;
 t_config* config = NULL;
 int socket_storage = -1;
@@ -11,7 +11,7 @@ uint32_t BLOCK_SIZE_BYTES = 0;
 char* WORKER_ID = NULL;
 static bool IS_MOCK = false;
 
-// ---- Inicialización ----
+// INICIALIZACION
 void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     iniciar_logger_worker();
     config = iniciar_config(config_path);
@@ -113,7 +113,7 @@ void iniciar_memoria(){
     memory_init(tam_memoria, tam_pagina, retardo, algoritmo);
 }
 
-// ---- Conectar y pedir block size al Storage ----
+// Conectar y pedir block size al Storage
 int conectar_storage(void) {
     //codigo para testear worker sin otros modulos
     if (IS_MOCK) { 
@@ -143,10 +143,9 @@ int handshake_storage_pedir_blocksize(void) {
         log_info(logger, "[MOCK] BLOCK_SIZE=%u", BLOCK_SIZE_BYTES);
         return 0;
     }
-    //
 
-    // Enviar petición GET_BLOCK_SIZE
-    log_info(logger, "Enviando GET_BLOCK_SIZE (100) al Storage");
+    // Enviar petición GET_BLOCK_SIZE CON EL ID DEL WORKER
+    log_info(logger, "Enviando GET_BLOCK_SIZE (100) al Storage con ID: %s", WORKER_ID);
 
     int cod_op = GET_BLOCK_SIZE;
     int cod_op_network = htonl(cod_op);
@@ -154,7 +153,25 @@ int handshake_storage_pedir_blocksize(void) {
     ssize_t sent_bytes = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
     log_info(logger, "Bytes enviados: %zd", sent_bytes);
 
-    // Esperar respuesta
+    // ENVIAR ID INMEDIATAMENTE DESPUÉS DEL CÓDIGO DE OPERACIÓN
+    uint32_t tam_id = strlen(WORKER_ID) + 1; // +1 para NULL
+    uint32_t tam_id_network = htonl(tam_id);
+    
+    sent_bytes = send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (sent_bytes <= 0) {
+        log_error(logger, "Error al enviar tamaño de ID al Storage");
+        return -1;
+    }
+    
+    sent_bytes = send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
+    if (sent_bytes <= 0) {
+        log_error(logger, "Error al enviar ID al Storage");
+        return -1;
+    }
+
+    log_info(logger, "ID enviado al Storage: %s (%u bytes)", WORKER_ID, tam_id);
+
+    // LUEGO esperar respuesta normal del Storage
     log_info(logger, "Esperando respuesta del Storage...");
     
     int cod_respuesta;
@@ -189,7 +206,7 @@ int handshake_storage_pedir_blocksize(void) {
     return 0;
 }
 
-// ---- Conectar al Master y enviar ID ----
+// Conectar al Master y enviar ID
 int conectar_master(void) {
     //codigo para testear worker sin otros modulos
     if (IS_MOCK) {
@@ -218,12 +235,12 @@ int handshake_master_enviar_id(void) {
         log_info(logger, "[MOCK] Handshake Master omitido");
         return 0;
     }
-    //
 
-    // Enviar HANDSHAKE_WORKER (102) al Master
+    // Enviar HANDSHAKE_WORKER (102) al Master CON EL ID
     op_code cod_op = HANDSHAKE_WORKER;
-    log_info(logger, "Enviando handshake al Master: código %d", cod_op);
+    log_info(logger, "Enviando handshake al Master: código %d con ID: %s", cod_op, WORKER_ID);
     
+    // 1. Enviar código de operación
     ssize_t bytes_sent = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
     
     if (bytes_sent <= 0) {
@@ -231,7 +248,23 @@ int handshake_master_enviar_id(void) {
         return -1;
     }
     
-    log_info(logger, "Handshake enviado al Master (%ld bytes)", bytes_sent);
+    // 2. Enviar el ID del Worker como string
+    uint32_t tam_id = strlen(WORKER_ID) + 1; // +1 para el NULL
+    uint32_t tam_id_network = htonl(tam_id);
+    
+    bytes_sent = send(socket_master, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar tamaño de ID al Master");
+        return -1;
+    }
+    
+    bytes_sent = send(socket_master, WORKER_ID, tam_id, MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar ID al Master");
+        return -1;
+    }
+    
+    log_info(logger, "Handshake enviado al Master con ID: %s (%ld bytes)", WORKER_ID, bytes_sent);
 
     // Esperar confirmación del Master
     op_code respuesta;
@@ -256,7 +289,7 @@ int handshake_master_enviar_id(void) {
     }
 }
 
-// ---- Placeholder: bucle para recibir mensajes del Master ----
+// Placeholder: bucle para recibir mensajes del Master
 void bucle_escuchar_master(void) {
     log_info(logger, "Entrando al loop de escucha del Master...");
     while (1) {
@@ -348,7 +381,6 @@ void bucle_escuchar_master(void) {
 }
 
 
-
 // Función para notificar al Master que se está realizando una lectura
 void enviar_notificacion_lectura_master(uint32_t query_id) {
     log_info(logger, "Notificando lectura al Master - Query %u", query_id);
@@ -409,7 +441,7 @@ void enviar_error_a_master(uint32_t query_id, const char* mensaje_error) {
     log_info(logger, "Error enviado al Master - Query %u", query_id);
 }
 
-// ---- Ejecutar Query ----
+// Ejecutar Query
 void ejecutar_query(t_query* q) {
     const char* base_path = config_get_string_value(config, "PATH_QUERIES");
     char fullpath[PATH_MAX];
@@ -463,7 +495,7 @@ void ejecutar_query(t_query* q) {
     enviar_finalizacion_exitosa_master(q->id);
 }
 
-// ---- Cleanup ----
+// Cleanup
 void finalizar_worker(void) {
     if (socket_master != -1) liberar_conexion(socket_master);
     if (socket_storage != -1) liberar_conexion(socket_storage);

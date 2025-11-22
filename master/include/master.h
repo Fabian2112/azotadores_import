@@ -28,6 +28,7 @@ typedef struct {
 
 typedef struct {
     int worker_id;
+    char* worker_id_str; // ID como string (opcional)
     int socket_worker;
     bool ocupado;
     bool conectado;
@@ -107,7 +108,7 @@ void agregar_worker(t_worker* worker);
 void eliminar_worker(t_worker* worker);
 t_worker* buscar_worker_por_id(int worker_id);
 void procesar_mensajes_worker(t_worker* worker);
-void procesar_lectura_worker(t_log* logger, t_worker* worker);
+void procesar_lectura_worker(t_log* logger, t_worker* worker, void* buffer);
 void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
 void procesar_resultado_read(t_worker* worker, void* buffer);

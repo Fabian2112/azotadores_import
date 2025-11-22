@@ -20,6 +20,7 @@ typedef enum {
 // Estructura para worker en storage
 typedef struct {
     int worker_id;
+    char* worker_id_str; // ID como string (opcional)
     int socket_worker;
     bool conectado;
 } t_worker_storage;
