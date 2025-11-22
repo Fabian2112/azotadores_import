@@ -1,4 +1,4 @@
-#include "worker.h"
+
 #include "queryHelper.h"  // Para ejecutar_instruccion
 #include "memoryHelper.h" // Para memory_init
 
@@ -347,33 +347,79 @@ void bucle_escuchar_master(void) {
     }
 }
 
+
+
+// Función para notificar al Master que se está realizando una lectura
+void enviar_notificacion_lectura_master(uint32_t query_id) {
+    log_info(logger, "Notificando lectura al Master - Query %u", query_id);
+    
+    t_paquete* paquete = crear_paquete(MENSAJE_LECTURA, logger);
+    
+    if (paquete == NULL) {
+        log_error(logger, "Error al crear paquete de notificación de lectura");
+        return;
+    }
+    
+    // Agregar query_id a la notificación
+    agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
+    
+    enviar_paquete(paquete, socket_master);
+    eliminar_paquete(paquete);
+    
+    log_info(logger, "Notificación de lectura enviada al Master - Query %u", query_id);
+}
+
+void enviar_finalizacion_exitosa_master(uint32_t query_id) {
+    log_info(logger, "Enviando finalización exitosa al Master - Query %u", query_id);
+    
+    t_paquete* paquete = crear_paquete(QUERY_FINALIZADA, logger);
+    
+    if (paquete == NULL) {
+        log_error(logger, "Error al crear paquete de finalización");
+        return;
+    }
+    
+    // Agregar mensaje de éxito
+    char* mensaje = "Query ejecutada correctamente";
+    agregar_a_paquete(paquete, mensaje, strlen(mensaje) + 1);
+    
+    enviar_paquete(paquete, socket_master);
+    eliminar_paquete(paquete);
+    
+    log_info(logger, "Finalización exitosa enviada al Master - Query %u", query_id);
+}
+
+// Función para enviar errores al Master
+void enviar_error_a_master(uint32_t query_id, const char* mensaje_error) {
+    log_error(logger, "Enviando error al Master - Query %u: %s", query_id, mensaje_error);
+    
+    t_paquete* paquete = crear_paquete(ERROR_EJECUCION, logger);
+    
+    if (paquete == NULL) {
+        log_error(logger, "Error al crear paquete de error");
+        return;
+    }
+    
+    // Agregar mensaje de error
+    agregar_a_paquete(paquete, (void*)mensaje_error, strlen(mensaje_error) + 1);
+    
+    enviar_paquete(paquete, socket_master);
+    eliminar_paquete(paquete);
+    
+    log_info(logger, "Error enviado al Master - Query %u", query_id);
+}
+
 // ---- Ejecutar Query ----
 void ejecutar_query(t_query* q) {
     const char* base_path = config_get_string_value(config, "PATH_QUERIES");
     char fullpath[PATH_MAX];
     
     snprintf(fullpath, sizeof(fullpath), "%s/%s", base_path, q->path);
-    // DEBUG: Mostrar las rutas
-    log_info(logger, "## Query %u: Base path configurado: '%s'", q->id, base_path);
-    log_info(logger, "## Query %u: Path recibido del Master: '%s'", q->id, q->path);
-    log_info(logger, "## Query %u: Ruta completa: '%s'", q->id, fullpath);
-    
-    // Verificar si el directorio base existe
-    struct stat st;
-    if (stat(base_path, &st) == -1) {
-        log_error(logger, "## Query %u: El directorio base no existe: %s", q->id, base_path);
-        return;
-    }
-    
-    // Verificar si el archivo existe
-    if (access(fullpath, F_OK) == -1) {
-        log_error(logger, "## Query %u: El archivo no existe: %s", q->id, fullpath);
-        return;
-    }
 
     FILE* file = fopen(fullpath, "r");
     if (!file) {
         log_error(logger, "No se pudo abrir la query: %s", fullpath);
+        enviar_error_a_master(q->id, "No se pudo abrir archivo de query");
         return;
     }
 
@@ -381,24 +427,41 @@ void ejecutar_query(t_query* q) {
     size_t len = 0;
     uint32_t pc = 0;
 
-    while (getline(&line, &len, file) != -1) {
-        pc++;
-        if (pc < q->pc) continue;  // Para incluir la instrucción actual
-        
-        line[strcspn(line, "\n")] = '\0'; // limpiar salto de línea
-        if (strlen(line) == 0) continue;  // ignorar líneas vacías
+    // Notificar inicio de query al Master
+    enviar_notificacion_lectura_master(q->id);
 
+    while (getline(&line, &len, file) != -1) {
+        line[strcspn(line, "\n")] = '\0'; // limpiar salto de línea
+        
+        // Ignorar líneas vacías y comentarios
+        if (strlen(line) == 0 || line[0] == '#') continue;
+        
+        // Si el PC actual es menor que el PC de reanudación, saltar
+        if (pc < q->pc) {
+            pc++;
+            continue;
+        }
+
+        // ===== FETCH - Mostrar instrucción que se va a ejecutar =====
         log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
-        ejecutar_instruccion(q->id, line);
+        
+        // ===== EXECUTE - Ejecutar instrucción pasándole el PC =====
+        ejecutar_instruccion(q->id, line, pc);
+        
+        // ===== LOG post-ejecución =====
         log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
 
+        // Incrementar PC después de ejecutar
+        pc++;
     }
 
     free(line);
     fclose(file);
-    log_info(logger, "## Query %u: Finalizada.", q->id);
-}
 
+    // Notificar finalización de query al Master
+    log_info(logger, "## Query %u: Finalizada.", q->id);
+    enviar_finalizacion_exitosa_master(q->id);
+}
 
 // ---- Cleanup ----
 void finalizar_worker(void) {

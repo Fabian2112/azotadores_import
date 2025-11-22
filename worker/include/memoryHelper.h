@@ -2,7 +2,6 @@
 #define MEMORY_HELPER_H_
 
 #include "worker.h"
-#include <sys/time.h>
 
 
 // ESTRUCTURAS

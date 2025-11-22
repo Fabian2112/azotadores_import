@@ -745,3 +745,21 @@ void* handle_client(void* arg) {
     free(context);
     return NULL;
 }
+
+
+// Función auxiliar para enviar respuesta OK
+void enviar_ok(int socket_cliente) {
+    // Asegurar que OP_OK está definido correctamente
+    #ifndef OP_OK
+    #define OP_OK 209
+    #endif
+    
+    int respuesta = htonl(OP_OK);
+    ssize_t bytes_sent = send(socket_cliente, &respuesta, sizeof(int), MSG_NOSIGNAL);
+    
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar OP_OK: %s", strerror(errno));
+    } else {
+        log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zd)", OP_OK, bytes_sent);
+    }
+}

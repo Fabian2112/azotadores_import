@@ -2,12 +2,7 @@
 #include <cliente.h>
 #include <server.h>
 
-/*
-int main(int argc, char* argv[]) {
-    saludar("storage");
-    return 0;
-}
-*/
+// VARIABLES GLOBALES
 
 t_log* logger = NULL;
 static storage_t* global_storage = NULL;
@@ -16,6 +11,9 @@ pthread_mutex_t mutex_workers_storage;
 int contador_worker_id_storage = 0;
 
 
+// FUNCIONES AUXILIARES
+
+// Función segura para concatenar rutas
 static void safe_path_join(char *dest, size_t max, const char *fmt, ...) {
     va_list args;
     va_start(args, fmt);
@@ -29,7 +27,6 @@ static void safe_path_join(char *dest, size_t max, const char *fmt, ...) {
         dest[max - 1] = '\0';
     }
 }
-
 
 // Calcular total_blocks basado en FS_SIZE y BLOCK_SIZE
 static size_t calculate_total_blocks(size_t fs_size, size_t block_size) {
@@ -47,6 +44,23 @@ static size_t calculate_total_blocks(size_t fs_size, size_t block_size) {
     return total_blocks;
 }
 
+// FUNCIONES AUXILIARES PARA DELAY
+void apply_operation_delay(storage_t* storage) {
+    int delay_ms = config_get_int_value(storage->storage_config, "RETARDO_OPERACION");
+    if (delay_ms > 0) {
+        usleep(delay_ms * 1000);
+    }
+}
+
+void apply_block_access_delay(storage_t* storage, size_t block_count) {
+    int delay_per_block = config_get_int_value(storage->storage_config, "RETARDO_ACCESO_BLOQUE");
+    if (delay_per_block > 0) {
+        usleep(delay_per_block * block_count * 1000);
+    }
+}
+
+
+// FUNCIONES DE INICIALIZACION Y DESTRUCCION
 storage_t* inicializar_storage(const char* config_path) {
 
     // Primero buscar el archivo de configuración en ubicaciones relativas
@@ -191,61 +205,6 @@ storage_t* inicializar_storage(const char* config_path) {
     return storage;
 }
 
-
-int main(int argc, char* argv[]) {
-    if (argc != 2) {
-        fprintf(stderr, "Usage: %s <config_path>\n", argv[0]);
-        fprintf(stderr, "Ejemplo: ./storage storage.config\n");
-        fprintf(stderr, "Ejemplo: ./storage ../storage.config\n");
-        return 1;
-    }
-
-    printf("Iniciando Storage...\n");
-    printf("Archivo de configuración solicitado: %s\n", argv[1]);
-    
-    // Mostrar directorio actual
-    char cwd[1024];
-    if (getcwd(cwd, sizeof(cwd)) != NULL) {
-        printf("Directorio actual: %s\n", cwd);
-    }
-
-    // Inicializar lista de workers para storage
-    lista_workers_storage = list_create();
-    pthread_mutex_init(&mutex_workers_storage, NULL);
-
-    // Inicializar storage
-    global_storage = inicializar_storage(argv[1]);
-    if (!global_storage) {
-        fprintf(stderr, "Fallo para inicializar storage\n");
-        list_destroy(lista_workers_storage);
-        pthread_mutex_destroy(&mutex_workers_storage);
-        return 1;
-    }
-
-    printf("Storage INICIALIZADO\n");
-    printf("Root path: %s\n", global_storage->root_path);
-    
-    // Iniciar servidor con mensaje específico
-    log_info(logger, "=== Servidor Storage iniciado ===");
-    log_info(logger, "Esperando conexiones de Workers...");
-    printf("Server iniciado, esperando conexiones de Workers...\n");
-
-    // Iniciar servidor
-    iniciar_servidor_storage();
-
-    // Mantener el proceso principal activo
-    while (1) {
-        sleep(1);
-    }
-
-    // Limpiar recursos
-    list_destroy_and_destroy_elements(lista_workers_storage, free);
-    pthread_mutex_destroy(&mutex_workers_storage);
-    storage_destroy(global_storage);
-    return 0;
-}
-
-
 void iniciar_servidor_storage() {
     // Obtener puerto de escucha desde configuración
     int puerto_escucha = config_get_int_value(global_storage->storage_config, "PUERTO_ESCUCHA");
@@ -342,7 +301,6 @@ void iniciar_servidor_storage() {
     close(socket_servidor);
 }
 
-
 void* atender_worker_storage(void* args) {
     t_worker_storage* worker = (t_worker_storage*)args;
     
@@ -350,6 +308,7 @@ void* atender_worker_storage(void* args) {
     
     //Procesar mensajes del worker
     bool conexion_activa = true;
+    uint32_t current_pc = 0; // Track PC por worker
     
     while (conexion_activa && worker->conectado) {
         // Verificar si la conexión sigue activa
@@ -365,6 +324,14 @@ void* atender_worker_storage(void* args) {
         log_info(logger, "Worker %d envió código OP: %d", worker->worker_id, cod_op);
 
         switch (cod_op) {
+            case OP_PROGRAM_COUNTER: {
+                // Recibir y almacenar el PC
+                uint32_t pc_network;
+                recv(worker->socket_worker, &pc_network, sizeof(uint32_t), MSG_WAITALL);
+                current_pc = ntohl(pc_network);
+                log_info(logger, "PC recibido del Worker %d: %u", worker->worker_id, current_pc);
+                break;
+            }
             case GET_BLOCK_SIZE: {
                 log_info(logger, "Worker %d solicitó BLOCK_SIZE", worker->worker_id);
                 
@@ -519,8 +486,7 @@ static int remove_directory_recursive(const char* path) {
     return result;
 }
 
-
-// En storage.c - Función create_initial_file completamente corregida
+// Crear el initial_file con tag BASE
 int create_initial_file(storage_t* storage) {
     log_info(logger, "Creando initial_file con tag BASE...");
     
@@ -789,8 +755,7 @@ int create_initial_file(storage_t* storage) {
     return 0;
 }
 
-
-
+// Inicializar storage en modo FRESH_START
 int initialize_fresh_storage(storage_t* storage) {
     log_info(logger, "Inicializando storage desde cero (FRESH_START)...");
        
@@ -1050,7 +1015,6 @@ written = snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->r
     return 0;
 }
 
-
 int load_existing_storage(storage_t* storage) {
     log_info(logger, "Cargando storage existente...");
     
@@ -1143,7 +1107,7 @@ char* recibir_string_del_worker(int socket) {
     return str;
 }
 
-// Función auxiliar NUEVA - recibe string SIN esperar tamaño previo
+// Función auxiliar para recibir strings de tamaño conocido
 char* recibir_string_directo(int socket, uint32_t tam) {
     char* str = malloc(tam);
     if (recv(socket, str, tam, MSG_WAITALL) <= 0) {
@@ -1153,31 +1117,17 @@ char* recibir_string_directo(int socket, uint32_t tam) {
     return str;
 }
 
-// Función auxiliar para enviar respuesta OK
-void enviar_ok(int socket_cliente) {
-    // Asegurar que OP_OK está definido correctamente
-    #ifndef OP_OK
-    #define OP_OK 209
-    #endif
-    
-    int respuesta = htonl(OP_OK);
-    ssize_t bytes_sent = send(socket_cliente, &respuesta, sizeof(int), MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar OP_OK: %s", strerror(errno));
-    } else {
-        log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zd)", OP_OK, bytes_sent);
-    }
-}
 
+// IMPLEMENTACIÓN OPERACIONES
 
-// IMPLEMENTACIÓN COMPLETA DE LAS OPERACIONES DEL STORAGE
-
+// CREATE
 // Función auxiliar para crear estructura de directorios de un archivo
 int create_file_structure(storage_t* storage, const char* filename, const char* tag) {
     char path[MAX_PATH_LENGTH * 2];
     int written;
     
+    log_info(logger, "CREATE_STRUCTURE: Creando estructura para %s:%s", filename, tag);
+
     // Crear directorio del archivo
     written = snprintf(path, sizeof(path), "%s/%s/%s", storage->root_path, FILES_DIR, filename);
     if (written < 0 || written >= (int)sizeof(path)) {
@@ -1230,9 +1180,6 @@ int create_file_structure(storage_t* storage, const char* filename, const char* 
     
     return 0;
 }
-
-
-// OPERACIONES PRINCIPALES
 
 int storage_create_file(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
@@ -1334,7 +1281,6 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
     return 0;
 }
 
-
 void manejar_create_file(int socket_cliente) {
     log_info(logger, "Manejando CREATE_FILE");
     
@@ -1379,6 +1325,8 @@ void manejar_create_file(int socket_cliente) {
     free(tag);
 }
 
+
+// TRUNCATE
 // Función para obtener el estado de un archivo
 int get_file_status(storage_t* storage, const char* filename, const char* tag) {
     char metadata_path[MAX_PATH_LENGTH * 2];
@@ -1407,7 +1355,6 @@ int get_file_status(storage_t* storage, const char* filename, const char* tag) {
     config_destroy(metadata);
     return status;
 }
-
 
 // Función para obtener la lista de bloques de un archivo
 t_list* get_file_blocks(storage_t* storage, const char* filename, const char* tag) {
@@ -1467,7 +1414,6 @@ char* get_logical_block_path(storage_t* storage, const char* filename, const cha
     }
     return path;
 }
-
 
 int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size) {
     pthread_mutex_lock(&storage->mutex);
@@ -1707,6 +1653,7 @@ void manejar_truncate_file(int socket_cliente) {
 }
 
 
+// WRITE
 // Función para asignar un bloque físico libre
 int allocate_physical_block(storage_t* storage) {
     // Buscar el primer bit libre en el bitmap
@@ -1737,7 +1684,6 @@ char* get_physical_block_path(storage_t* storage, int block_num) {
     
     return path;
 }
-
 
 int storage_write_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, const void* data) {
     pthread_mutex_lock(&storage->mutex);
@@ -1843,7 +1789,6 @@ int storage_write_block(storage_t* storage, const char* filename, const char* ta
     return 0;
 }
 
-
 void manejar_write_page(int socket_cliente) {
     log_info(logger, "Manejando WRITE_PAGE");
     
@@ -1940,6 +1885,7 @@ void manejar_write_page(int socket_cliente) {
 }
 
 
+// FLUSH
 int storage_flush_file(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
@@ -2082,6 +2028,7 @@ void manejar_flush_file(int socket_cliente) {
 }
 
 
+// COMMIT
 // Función para calcular hash de un bloque (para deduplicación)
 unsigned char* calculate_block_hash(const void* data, size_t size, unsigned char* hash_out) {
     EVP_MD_CTX* ctx = EVP_MD_CTX_new();
@@ -2335,8 +2282,8 @@ void manejar_commit_file(int socket_cliente) {
 }
 
 
-int storage_read_block(storage_t* storage, const char* filename, const char* tag, 
-                       size_t block_num, void* buffer, size_t buffer_size) {
+// READ
+int storage_read_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, void* buffer, size_t buffer_size) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
@@ -2430,7 +2377,6 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
 void manejar_read_page(int socket_cliente) {
     log_info(logger, "Manejando READ_PAGE");
     
-    // Recibir file_tag
     char* file_tag = recibir_string_del_worker(socket_cliente);
     if (!file_tag) {
         log_error(logger, "Error al recibir file_tag en READ");
@@ -2438,21 +2384,31 @@ void manejar_read_page(int socket_cliente) {
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+
+    log_info(logger, "READ_PAGE - file_tag recibido: %s", file_tag);
     
     // Recibir número de página
     uint32_t pagina_network;
-    if (recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL) <= 0) {
-        free(file_tag);
-        log_error(logger, "Error al recibir número de página en READ");
+    ssize_t bytes_recv = recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL);
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error recibiendo página en READ_PAGE: %zd bytes", bytes_recv);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    if (bytes_recv != sizeof(uint32_t)) {
+        log_error(logger, "Página incompleta en READ_PAGE: %zd de %zu bytes", 
+                 bytes_recv, sizeof(uint32_t));
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
     uint32_t pagina = ntohl(pagina_network);
     
-    log_info(logger, "READ_PAGE solicitado: %s, página: %u", file_tag, pagina);
-    
-    // Parsear file_tag en filename y tag
+    log_info(logger, "READ_PAGE recibido: %s, página: %u", file_tag, pagina);
+
+    // Parsear file_tag internamente
     char* filename = NULL;
     char* tag = NULL;
     char* separador = strchr(file_tag, ':');
@@ -2466,14 +2422,10 @@ void manejar_read_page(int socket_cliente) {
         tag = strdup("BASE");
     }
     
-    log_info(logger, "READ_PAGE parseado: filename='%s', tag='%s', página=%u", 
-             filename, tag, pagina);
-    
     // Allocar buffer para los datos
     void* buffer = malloc(global_storage->block_size);
     if (!buffer) {
         log_error(logger, "Error al allocar buffer para lectura");
-        free(file_tag);
         free(filename);
         free(tag);
         int error = htonl(OP_ERROR);
@@ -2493,9 +2445,9 @@ void manejar_read_page(int socket_cliente) {
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         
         free(buffer);
-        free(file_tag);
         free(filename);
         free(tag);
+        free(file_tag);
         return;
     }
     
@@ -2512,9 +2464,9 @@ void manejar_read_page(int socket_cliente) {
     if (bytes_sent <= 0) {
         log_error(logger, "Error al enviar tamaño del buffer");
         free(buffer);
-        free(file_tag);
         free(filename);
         free(tag);
+        free(file_tag);
         return;
     }
     
@@ -2531,22 +2483,22 @@ void manejar_read_page(int socket_cliente) {
     
     // Liberar recursos
     free(buffer);
-    free(file_tag);
     free(filename);
     free(tag);
-    
-    log_info(logger, "READ_PAGE completado exitosamente para: %s:%s, página: %u", 
-             filename, tag, pagina);
+    free(file_tag);
+
+    log_info(logger, "READ_PAGE - Procesamiento completamente finalizado para página: %u", pagina);
 }
 
 
+// TAG
 int storage_tag_file(storage_t* storage, const char* filename, const char* source_tag, const char* dest_tag) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
     log_info(logger, "TAG_FILE: Copiando %s:%s a %s:%s", filename, source_tag, filename, dest_tag);
     
-    // Verificar que el archivo origen existe
+    // 1.Verificar que el archivo origen existe
     char source_metadata_path[MAX_PATH_LENGTH];
     safe_path_join(
         source_metadata_path, sizeof(source_metadata_path),
@@ -2560,7 +2512,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // Verificar que el tag destino no existe
+    // 2.Verificar que el tag destino no existe
     char dest_dir_path[MAX_PATH_LENGTH];
     safe_path_join(
         dest_dir_path, sizeof(dest_dir_path),
@@ -2574,43 +2526,92 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // Crear estructura del tag destino
+    // 3.Crear estructura del tag destino
+    log_info(logger, "TAG_FILE: Creando estructura destino...");
     if (create_file_structure(storage, filename, dest_tag) != 0) {
         log_error(logger, "TAG_FILE: Error al crear estructura destino");
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
     
-    // Copiar metadata del origen al destino
-    t_config* source_metadata = config_create(source_metadata_path);
-    if (!source_metadata) {
-        log_error(logger, "TAG_FILE: Error al cargar metadata origen");
+    // 4. VERIFICAR QUE LA ESTRUCTURA SE CREÓ
+    char dest_metadata_path[MAX_PATH_LENGTH];
+    safe_path_join(dest_metadata_path, sizeof(dest_metadata_path),
+        "%s/%s/%s/%s/%s", storage->root_path, FILES_DIR, filename, dest_tag, METADATA_FILENAME);
+    
+    // Esperar y verificar que el directorio se creó
+    usleep(100000); // 100ms para permitir que el sistema de archivos se actualice
+    
+    struct stat st;
+    if (stat(dest_dir_path, &st) == -1) {
+        log_error(logger, "TAG_FILE: Directorio destino no se creó: %s", dest_dir_path);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
     
-    char dest_metadata_path[MAX_PATH_LENGTH];
-    safe_path_join(
-        dest_metadata_path, sizeof(dest_metadata_path),
-        "%s/%s/%s/%s/%s",
-        storage->root_path, FILES_DIR, filename, dest_tag, METADATA_FILENAME
-    );
+    // 5. CREAR METADATA DESTINO CON MÁS VERIFICACIONES
+    log_info(logger, "TAG_FILE: Creando metadata destino en: %s", dest_metadata_path);
     
-    // Cambiar estado a WORK_IN_PROGRESS en el destino
-    config_set_value(source_metadata, "ESTADO", "WORK_IN_PROGRESS");
-    config_save(source_metadata);
+    // Crear el archivo manualmente primero
+    FILE* metadata_file = fopen(dest_metadata_path, "w");
+    if (!metadata_file) {
+        log_error(logger, "TAG_FILE: Error al crear archivo metadata: %s", strerror(errno));
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    fclose(metadata_file);
+    
+    // Ahora usar config_create
+    t_config* dest_metadata = config_create(dest_metadata_path);
+    if (!dest_metadata) {
+        log_error(logger, "TAG_FILE: Error al cargar configuración de metadata desde: %s", dest_metadata_path);
+        // Intentar diagnóstico adicional
+        log_error(logger, "TAG_FILE: Verificando permisos en: %s", dest_metadata_path);
+        if (access(dest_metadata_path, R_OK | W_OK) != 0) {
+            log_error(logger, "TAG_FILE: Sin permisos de lectura/escritura en: %s", dest_metadata_path);
+        }
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    // Cargar metadata origen
+    t_config* source_metadata = config_create(source_metadata_path);
+    if (!source_metadata) {
+        log_error(logger, "TAG_FILE: No se pudo abrir metadata origen %s:%s", filename, source_tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    // Copiar valores del metadata origen al destino
+    char* tamaño = config_get_string_value(source_metadata, "TAMAÑO");
+    char* bloques = config_get_string_value(source_metadata, "BLOCKS");
+    char* estado = config_get_string_value(source_metadata, "ESTADO");
+    log_debug(logger, "TAG_FILE: Estado del archivo origen %s:%s: %s", filename, source_tag, estado ? estado : "NULL");
+    
+    if (tamaño) config_set_value(dest_metadata, "TAMAÑO", tamaño);
+    if (bloques) config_set_value(dest_metadata, "BLOCKS", bloques);
+    
+    // El nuevo tag siempre empieza en estado WORK_IN_PROGRESS
+    config_set_value(dest_metadata, "ESTADO", "WORK_IN_PROGRESS");
+    
+    if (!config_save(dest_metadata)) {
+        log_error(logger, "TAG_FILE: Error al guardar metadata destino");
+        config_destroy(source_metadata);
+        config_destroy(dest_metadata);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
     
     // Obtener bloques del archivo origen
     t_list* blocks = get_file_blocks(storage, filename, source_tag);
+    if (!blocks) {
+        log_error(logger, "TAG_FILE: Error al obtener bloques del archivo origen");
+        config_destroy(source_metadata);
+        config_destroy(dest_metadata);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
 
-    // PATH: blocks origen
-    char source_blocks_path[MAX_PATH_LENGTH];
-    safe_path_join(
-        source_blocks_path, sizeof(source_blocks_path),
-        "%s/%s/%s/%s/%s",
-        storage->root_path, FILES_DIR, filename, source_tag, LOGICAL_BLOCKS_DIR
-    );
-    
     // PATH: blocks destino
     char dest_blocks_path[MAX_PATH_LENGTH];
     safe_path_join(
@@ -2619,7 +2620,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         storage->root_path, FILES_DIR, filename, dest_tag, LOGICAL_BLOCKS_DIR
     );
     
-    // Copiar bloques (Hard links)
+    // Copiar bloques (crear hard links)
     for (int i = 0; i < list_size(blocks); i++) {
         int physical_block = (int)(long)list_get(blocks, i);
         
@@ -2629,25 +2630,36 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
             continue;
         }
         
-        char source_logical_path[MAX_PATH_LENGTH] __attribute__((unused));
-
-        //snprintf(source_logical_path, sizeof(source_logical_path), "%s/" LOGICAL_BLOCK_FORMAT, source_blocks_path, i);
-        
+        // Crear path para el bloque lógico destino
         char dest_logical_path[MAX_PATH_LENGTH];
-        //snprintf(dest_logical_path, sizeof(dest_logical_path), "%s/" LOGICAL_BLOCK_FORMAT, dest_blocks_path, i);
+        safe_path_join(
+            dest_logical_path, sizeof(dest_logical_path),
+            "%s/%06d.dat",
+            dest_blocks_path, i
+        );
         
         // Crear hard link al mismo bloque físico
         if (link(physical_path, dest_logical_path) == -1) {
-            log_error(logger, "TAG_FILE: Error al crear hard link: %s", strerror(errno));
+            log_error(logger, "TAG_FILE: Error al crear hard link para bloque %d: %s", 
+                     physical_block, strerror(errno));
+            free(physical_path);
+            continue;
         }
         
+        log_debug(logger, "TAG_FILE: Creado hard link %s -> %s", dest_logical_path, physical_path);
         free(physical_path);
+        
+        // Aplicar delay por acceso a bloque
+        apply_block_access_delay(storage, 1);
     }
     
+    // Limpiar recursos
     list_destroy(blocks);
     config_destroy(source_metadata);
+    config_destroy(dest_metadata);
     
-    log_info(logger, "TAG_FILE: Copia completada %s:%s -> %s:%s", filename, source_tag, filename, dest_tag);
+    log_info(logger, "TAG_FILE: Copia completada exitosamente %s:%s -> %s:%s", 
+             filename, source_tag, filename, dest_tag);
     
     pthread_mutex_unlock(&storage->mutex);
     return 0;
@@ -2656,41 +2668,112 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
 void manejar_tag_file(int socket_cliente) {
     log_info(logger, "Manejando TAG_FILE");
     
-    // Recibir origen
+    // Recibir origen (formato: filename:tag)
     char* origen = recibir_string_del_worker(socket_cliente);
     if (!origen) {
-        log_error(logger, "Error al recibir origen en TAG");
+        log_error(logger, "Error al recibir origen en TAG_FILE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+
+    log_info(logger, "TAG_FILE - Origen recibido: %s", origen);
     
-    // Recibir destino
+    // Recibir destino (formato: filename:tag o solo tag)
     char* destino = recibir_string_del_worker(socket_cliente);
     if (!destino) {
         free(origen);
-        log_error(logger, "Error al recibir destino en TAG");
+        log_error(logger, "Error al recibir destino en TAG_FILE");
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    log_info(logger, "TAG_FILE - Destino recibido: %s", destino);
+    
+    // Parsear origen (filename:tag)
+    char* filename_origen = NULL;
+    char* source_tag = NULL;
+    char* separador = strchr(origen, ':');
+    
+    if (separador) {
+        *separador = '\0';
+        filename_origen = strdup(origen);
+        source_tag = strdup(separador + 1);
+    } else {
+        // Si no hay ':', usar el string completo como filename y tag por defecto
+        filename_origen = strdup(origen);
+        source_tag = strdup("BASE");
+    }
+    
+    // Parsear destino (puede ser filename:tag o solo tag)
+    char* filename_destino = NULL;
+    char* dest_tag = NULL;
+    separador = strchr(destino, ':');
+    
+    if (separador) {
+        *separador = '\0';
+        filename_destino = strdup(destino);
+        dest_tag = strdup(separador + 1);
+    } else {
+        // Si no hay ':', usar el mismo filename del origen y el destino como tag
+        filename_destino = strdup(filename_origen);
+        dest_tag = strdup(destino);
+    }
+    
+    log_info(logger, "TAG_FILE parseado: %s:%s -> %s:%s", 
+             filename_origen, source_tag, filename_destino, dest_tag);
+    
+    // Verificar que los filenames coincidan (solo permitir copia entre mismo archivo)
+    if (strcmp(filename_origen, filename_destino) != 0) {
+        log_error(logger, "TAG_FILE: No se permite copia entre archivos diferentes (%s -> %s)", 
+                 filename_origen, filename_destino);
+        
+        free(filename_origen);
+        free(source_tag);
+        free(filename_destino);
+        free(dest_tag);
+        free(origen);
+        free(destino);
+        
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
     
-    log_info(logger, "TAG_FILE recibido: %s -> %s", origen, destino);
+    // Llamar a la función storage_tag_file
+    int result = storage_tag_file(global_storage, filename_origen, source_tag, dest_tag);
     
-    enviar_ok(socket_cliente);
+    // Liberar memoria
+    free(filename_origen);
+    free(source_tag);
+    free(filename_destino);
+    free(dest_tag);
     free(origen);
     free(destino);
-    log_info(logger, "TAG_FILE completado: %s -> %s", origen, destino);
+    
+    // Enviar respuesta
+    if (result == 0) {
+        enviar_ok(socket_cliente);
+        log_info(logger, "TAG_FILE completado exitosamente");
+    } else {
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        log_error(logger, "TAG_FILE falló");
+    }
+
+    log_info(logger, "TAG_FILE - Procesamiento completamente finalizado");
 }
 
 
+// DELETE
 int storage_delete_tag(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
     log_info(logger, "DELETE_TAG: Eliminando %s:%s", filename, tag);
     
-    // Verificar que el archivo existe
+    // 1. Verificar que el archivo existe
     char metadata_path[MAX_PATH_LENGTH];
     safe_path_join(
         metadata_path, sizeof(metadata_path),
@@ -2704,35 +2787,53 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
         return -1;
     }
     
-    // No permitir eliminar initial_file/BASE
+    // 2. No permitir eliminar initial_file/BASE (protección del sistema)
     if (strcmp(filename, "initial_file") == 0 && strcmp(tag, "BASE") == 0) {
         log_error(logger, "DELETE_TAG: No se puede eliminar initial_file/BASE");
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
     
+    // 3. Obtener bloques del archivo
     t_list* blocks = get_file_blocks(storage, filename, tag);
+    if (!blocks) {
+        log_error(logger, "DELETE_TAG: Error al obtener bloques del archivo %s:%s", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
     
-    // Liberar bloques físicos que no sean referenciados por otros archivos
+    // 4. Liberar bloques físicos que no sean referenciados por otros archivos
     for (int i = 0; i < list_size(blocks); i++) {
         int physical_block = (int)(long)list_get(blocks, i);
         
         // Verificar si el bloque es referenciado por otros archivos
         bool referenced = false;
         
-        if (!referenced && physical_block != 0) { // No liberar bloque 0
+        if (!referenced && physical_block != 0) { // No liberar bloque 0 (sistema)
             free_physical_block(storage, physical_block);
+            log_debug(logger, "DELETE_TAG: Bloque físico %d liberado", physical_block);
         }
         
         // Eliminar bloque lógico
         char* logical_path = get_logical_block_path(storage, filename, tag, i);
-        unlink(logical_path);
-        free(logical_path);
+        if (logical_path) {
+            if (unlink(logical_path) == -1) {
+                log_warning(logger, "DELETE_TAG: Error al eliminar bloque lógico %s: %s", 
+                           logical_path, strerror(errno));
+            } else {
+                log_debug(logger, "DELETE_TAG: Bloque lógico %s eliminado", logical_path);
+            }
+            free(logical_path);
+        }
+        
+        // Aplicar delay por acceso a bloque
+        apply_block_access_delay(storage, 1);
     }
     
+    // 5. Limpiar lista de bloques
     list_destroy(blocks);
     
-    // Eliminar directorio del tag
+    // 6. Eliminar directorio del tag de forma segura
     char tag_dir_path[MAX_PATH_LENGTH];
     safe_path_join(
         tag_dir_path, sizeof(tag_dir_path),
@@ -2740,10 +2841,42 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
         storage->root_path, FILES_DIR, filename, tag
     );
     
-    // Eliminar recursivamente el directorio
-    char command[MAX_PATH_LENGTH + 50];
-    snprintf(command, sizeof(command), "rm -rf \"%s\"", tag_dir_path);
-    system(command);
+    // Verificar que el directorio existe antes de eliminarlo
+    if (access(tag_dir_path, F_OK) == 0) {
+        // Eliminar recursivamente el directorio usando comando del sistema
+        char command[MAX_PATH_LENGTH + 50];
+        int written = snprintf(command, sizeof(command), "rm -rf \"%s\"", tag_dir_path);
+        
+        if (written < 0 || written >= (int)sizeof(command)) {
+            log_error(logger, "DELETE_TAG: Comando demasiado largo para eliminar directorio");
+            pthread_mutex_unlock(&storage->mutex);
+            return -1;
+        }
+        
+        log_debug(logger, "DELETE_TAG: Ejecutando comando: %s", command);
+        int result = system(command);
+        
+        if (result != 0) {
+            log_error(logger, "DELETE_TAG: Error al eliminar directorio %s (código: %d)", 
+                     tag_dir_path, result);
+            pthread_mutex_unlock(&storage->mutex);
+            return -1;
+        }
+        
+        log_debug(logger, "DELETE_TAG: Directorio %s eliminado exitosamente", tag_dir_path);
+    } else {
+        log_warning(logger, "DELETE_TAG: El directorio %s no existe", tag_dir_path);
+    }
+    
+    // 7. Verificar que se eliminó correctamente
+    if (access(metadata_path, F_OK) == 0) {
+        log_warning(logger, "DELETE_TAG: El archivo metadata aún existe después de la eliminación: %s", 
+                   metadata_path);
+        // Intentar eliminar el metadata directamente
+        if (unlink(metadata_path) == -1) {
+            log_error(logger, "DELETE_TAG: No se pudo eliminar metadata: %s", strerror(errno));
+        }
+    }
     
     log_info(logger, "DELETE_TAG: %s:%s eliminado exitosamente", filename, tag);
     
@@ -2754,9 +2887,10 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
 void manejar_delete_file(int socket_cliente) {
     log_info(logger, "Manejando DELETE_FILE");
     
+    // Recibir file_tag (filename:tag)
     char* file_tag = recibir_string_del_worker(socket_cliente);
     if (!file_tag) {
-        log_error(logger, "Error al recibir file_tag en DELETE");
+        log_error(logger, "Error al recibir file_tag en DELETE_FILE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
@@ -2764,24 +2898,102 @@ void manejar_delete_file(int socket_cliente) {
     
     log_info(logger, "DELETE_FILE recibido para: %s", file_tag);
     
-    enviar_ok(socket_cliente);
+    // Parsear file_tag en filename y tag
+    char* filename = NULL;
+    char* tag = NULL;
+    char* separador = strchr(file_tag, ':');
+    
+    if (separador) {
+        *separador = '\0';
+        filename = strdup(file_tag);
+        tag = strdup(separador + 1);
+        
+        // Validar que el tag no esté vacío
+        if (strlen(tag) == 0) {
+            free(tag);
+            tag = strdup("BASE");
+        }
+    } else {
+        // Si no hay ':', usar el string completo como filename y tag por defecto
+        filename = strdup(file_tag);
+        tag = strdup("BASE");
+    }
+    
+    log_info(logger, "DELETE_FILE parseado: filename='%s', tag='%s'", filename, tag);
+    
+    // Llamar a la función storage_delete_tag
+    int result = storage_delete_tag(global_storage, filename, tag);
+    
+    // Liberar memoria
+    free(filename);
+    free(tag);
     free(file_tag);
-    log_info(logger, "DELETE_FILE completado para: %s", file_tag);
+    
+    // Enviar respuesta
+    if (result == 0) {
+        enviar_ok(socket_cliente);
+        log_info(logger, "DELETE_FILE completado exitosamente");
+    } else {
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        log_error(logger, "DELETE_FILE falló");
+    }
+
+    log_info(logger, "DELETE_FILE - Procesamiento completamente finalizado");
 }
 
 
-// FUNCIONES AUXILIARES PARA DELAY
+// MAIN FUNCTION
 
-void apply_operation_delay(storage_t* storage) {
-    int delay_ms = config_get_int_value(storage->storage_config, "RETARDO_OPERACION");
-    if (delay_ms > 0) {
-        usleep(delay_ms * 1000);
+int main(int argc, char* argv[]) {
+    if (argc != 2) {
+        fprintf(stderr, "Usage: %s <config_path>\n", argv[0]);
+        fprintf(stderr, "Ejemplo: ./storage storage.config\n");
+        fprintf(stderr, "Ejemplo: ./storage ../storage.config\n");
+        return 1;
     }
-}
 
-void apply_block_access_delay(storage_t* storage, size_t block_count) {
-    int delay_per_block = config_get_int_value(storage->storage_config, "RETARDO_ACCESO_BLOQUE");
-    if (delay_per_block > 0) {
-        usleep(delay_per_block * block_count * 1000);
+    printf("Iniciando Storage...\n");
+    printf("Archivo de configuración solicitado: %s\n", argv[1]);
+    
+    // Mostrar directorio actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
     }
+
+    // Inicializar lista de workers para storage
+    lista_workers_storage = list_create();
+    pthread_mutex_init(&mutex_workers_storage, NULL);
+
+    // Inicializar storage
+    global_storage = inicializar_storage(argv[1]);
+    if (!global_storage) {
+        fprintf(stderr, "Fallo para inicializar storage\n");
+        list_destroy(lista_workers_storage);
+        pthread_mutex_destroy(&mutex_workers_storage);
+        return 1;
+    }
+
+    printf("Storage INICIALIZADO\n");
+    printf("Root path: %s\n", global_storage->root_path);
+    
+    // Iniciar servidor con mensaje específico
+    log_info(logger, "=== Servidor Storage iniciado ===");
+    log_info(logger, "Esperando conexiones de Workers...");
+    printf("Server iniciado, esperando conexiones de Workers...\n");
+
+    // Iniciar servidor
+    iniciar_servidor_storage();
+
+    // Mantener el proceso principal activo
+    while (1) {
+        sleep(1);
+    }
+
+    // Limpiar recursos
+    list_destroy_and_destroy_elements(lista_workers_storage, free);
+    pthread_mutex_destroy(&mutex_workers_storage);
+    storage_destroy(global_storage);
+    return 0;
 }

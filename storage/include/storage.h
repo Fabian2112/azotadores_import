@@ -33,7 +33,6 @@ void iniciar_servidor_storage();
 void* atender_worker_storage(void* args);
 
 char* recibir_string_del_worker(int socket);
-void enviar_ok(int socket);
 
 int allocate_physical_block(storage_t* storage);
 void free_physical_block(storage_t* storage, int block_num);

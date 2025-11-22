@@ -46,6 +46,10 @@ void bucle_escuchar_master(void);
 
 // ---- Ejecutar Query ----
 void ejecutar_query(t_query* q);
+void enviar_notificacion_lectura_master(uint32_t query_id);
+void enviar_finalizacion_exitosa_master(uint32_t query_id);
+void enviar_error_a_master(uint32_t query_id, const char* mensaje_error);
+void ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc);
 
 // ---- Finalizar ----
 void finalizar_worker(void);

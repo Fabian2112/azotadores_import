@@ -13,8 +13,8 @@ UTILS_DIR = ../utils/src
 
 # Archivos
 TARGET = $(BIN_DIR)/query
-SOURCES = $(SRC_DIR)/query.c $(UTILS_DIR)/cliente.c
-OBJECTS = $(OBJ_DIR)/query.o $(OBJ_DIR)/cliente.o
+SOURCES = $(SRC_DIR)/query.c $(UTILS_DIR)/cliente.c $(UTILS_DIR)/server.c
+OBJECTS = $(OBJ_DIR)/query.o $(OBJ_DIR)/cliente.o $(OBJ_DIR)/server.o
 
 # Regla principal
 all: directories $(TARGET)
@@ -36,6 +36,10 @@ $(OBJ_DIR)/query.o: $(SRC_DIR)/query.c $(INCLUDE_DIR)/query.h
 # Compilar cliente.c
 $(OBJ_DIR)/cliente.o: $(UTILS_DIR)/cliente.c $(UTILS_DIR)/../include/cliente.h
 	$(CC) $(CFLAGS) -c $(UTILS_DIR)/cliente.c -o $(OBJ_DIR)/cliente.o
+
+# Compilar server.c
+$(OBJ_DIR)/server.o: $(UTILS_DIR)/server.c $(UTILS_DIR)/../include/server.h
+	$(CC) $(CFLAGS) -c $(UTILS_DIR)/server.c -o $(OBJ_DIR)/server.o
 
 # Limpiar archivos generados
 clean:

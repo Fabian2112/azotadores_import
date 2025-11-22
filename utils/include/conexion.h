@@ -38,6 +38,7 @@
 #include <limits.h>
 #include <arpa/inet.h>
 #include <linux/limits.h>
+#include <sys/time.h>
 
 #include <openssl/evp.h>
 #include <openssl/sha.h>
@@ -182,6 +183,8 @@ typedef enum
     OP_OK=209,
     OP_ERROR=1,
 
+    RESULTADO_READ=210,
+    OP_PROGRAM_COUNTER=300,
     MENSAJE,
     PAQUETE,
     MENSAJE_LECTURA,

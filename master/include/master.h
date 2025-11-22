@@ -110,6 +110,7 @@ void procesar_mensajes_worker(t_worker* worker);
 void procesar_lectura_worker(t_log* logger, t_worker* worker);
 void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
+void procesar_resultado_read(t_worker* worker, void* buffer);
 
 // ==================== COMUNICACIÓN ====================
 
