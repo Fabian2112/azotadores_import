@@ -904,8 +904,24 @@ void procesar_mensajes_worker(t_worker* worker) {
         switch (cod_op) {
             case MENSAJE_LECTURA: {
                 // Notificación de inicio de lectura (303)
-                log_info(logger, "Worker %d notifica inicio de operación READ - Query %d", 
-                         worker->worker_id, worker->query_actual);
+                // IMPORTANTE: Consumir el resto del paquete que contiene query_id
+                t_list* elementos = recibir_paquete(logger, worker->socket_worker);
+                
+                if (elementos != NULL && list_size(elementos) > 0) {
+                    // Extraer query_id del primer elemento
+                    uint32_t query_id_notif;
+                    void* elem = list_get(elementos, 0);
+                    memcpy(&query_id_notif, elem, sizeof(uint32_t));
+                    
+                    log_info(logger, "Worker %d notifica inicio de operación READ - Query %u", 
+                             worker->worker_id, query_id_notif);
+                    
+                    list_destroy_and_destroy_elements(elementos, free);
+                } else {
+                    log_info(logger, "Worker %d notifica inicio de operación READ - Query %d", 
+                             worker->worker_id, worker->query_actual);
+                    if (elementos) list_destroy_and_destroy_elements(elementos, free);
+                }
                 break;
             }
                 

@@ -737,13 +737,6 @@ static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
 static void ejecutar_DELETE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
 
-    // Parsear obligatorio
-    char* filename;
-    char* tag;
-    parse_file_tag(file_tag, &filename, &tag);
-    
-    log_info(logger, "DELETE parseado: filename='%s', tag='%s'", filename, tag);
-
     // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
 
@@ -751,21 +744,19 @@ static void ejecutar_DELETE(uint32_t id, char* file_tag) {
     int cod_op = htonl(OP_DELETE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
 
-    // ENVIAR DOS STRINGS SEPARADOS
-    enviar_string_storage(filename, socket_storage);  // Primer string: filename
-    enviar_string_storage(tag, socket_storage);       // Segundo string: tag
+    // ENVIAR EL file_tag COMPLETO (filename:tag) como UN SOLO STRING
+    // El Storage lo parseará internamente
+    log_info(logger, "DELETE: Enviando file_tag completo: '%s'", file_tag);
+    enviar_string_storage(file_tag, socket_storage);
 
     // Esperar respuesta
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
     
     if (resultado) {
-        log_info(logger, "DELETE %s:%s exitoso", filename, tag);
+        log_info(logger, "DELETE %s exitoso", file_tag);
     } else {
-        log_error(logger, "Fallo DELETE %s:%s", filename, tag);
+        log_error(logger, "Fallo DELETE %s", file_tag);
     }
-    
-    free(filename);
-    free(tag);
 }
 
 static void ejecutar_END(uint32_t id) {

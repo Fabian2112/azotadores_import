@@ -2942,7 +2942,7 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
 void manejar_delete_file(int socket_cliente) {
     log_info(logger, "Manejando DELETE_FILE");
     
-    // Recibir file_tag (filename:tag)
+    // Recibir file_tag completo (formato: filename:tag)
     char* file_tag = recibir_string_del_worker(socket_cliente);
     if (!file_tag) {
         log_error(logger, "Error al recibir file_tag en DELETE_FILE");
@@ -2950,8 +2950,8 @@ void manejar_delete_file(int socket_cliente) {
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
-    
-    log_info(logger, "DELETE_FILE recibido para: %s", file_tag);
+
+    log_info(logger, "DELETE_FILE - file_tag recibido: %s", file_tag);
     
     // Parsear file_tag en filename y tag
     char* filename = NULL;
