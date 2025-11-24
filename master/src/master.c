@@ -454,23 +454,24 @@ void* atender_query_control(void* args) {
     int socket_qc = argumentos->socket_cliente;
     free(argumentos);
     
-    log_info(logger, "=== INICIANDO ATENCIÓN QUERY CONTROL ===");
+    log_info(logger, "=== INICIANDO ATENCIÓN QUERY CONTROL (Socket %d) ===", socket_qc);
     
-    // BUCLE PARA RECIBIR MÚLTIPLES QUERIES
+    // BUCLE PARA RECIBIR MÚLTIPLES QUERIES DEL MISMO QUERY CONTROL
     while (sistema_activo) {
         char* path_query = NULL;
         int prioridad = 0;
 
         // Recibir solicitud de Query Control
-        log_info(logger, "🔄 Esperando solicitud de Query Control...");
+        log_info(logger, "🔄 Esperando solicitud de Query Control (Socket %d)...", socket_qc);
         recibir_solicitud_query_control(socket_qc, &path_query, &prioridad);
         
         if (path_query == NULL) {
-            log_warning(logger, "Query Control cerró la conexión o error al recibir");
+            log_warning(logger, "Query Control (Socket %d) cerró la conexión o error al recibir", socket_qc);
             break;
         }
 
-        log_info(logger, "📨 Query recibida - Path: %s, Prioridad: %d", path_query, prioridad);
+        log_info(logger, "📨 Query recibida - Path: %s, Prioridad: %d (Socket %d)", 
+                 path_query, prioridad, socket_qc);
         
         // Crear nueva query
         log_info(logger, "🔧 Creando nueva query...");
@@ -504,26 +505,12 @@ void* atender_query_control(void* args) {
         log_info(logger, "🚀 Iniciando planificación para Query %d", nueva_query->query_id);
         planificar_siguiente_query();
 
-        // ESPERAR A QUE LA QUERY TERMINE
-        log_info(logger, "⏳ Esperando finalización de Query %d...", nueva_query->query_id);
-        while (true) {
-            pthread_mutex_lock(&mutex_queries);
-            t_query* query_actual = buscar_query_por_id(nueva_query->query_id);
-            
-            if (query_actual == NULL || query_actual->estado == QUERY_EXIT) {
-                pthread_mutex_unlock(&mutex_queries);
-                log_info(logger, "🏁 Query %d finalizada", nueva_query->query_id);
-                break;
-            }
-            pthread_mutex_unlock(&mutex_queries);
-            usleep(100000); // 100ms
-        }
-        
-        log_info(logger, "=== Query %d completada - Esperando siguiente query ===", 
-                 nueva_query->query_id);
+        // No esperamos a que termine - permitimos que se encolen múltiples queries
+        log_info(logger, "=== Query %d encolada - Socket %d listo para recibir siguiente query ===", 
+                 nueva_query->query_id, socket_qc);
     }
     
-    log_info(logger, "=== FIN ATENCIÓN QUERY CONTROL ===");
+    log_info(logger, "=== FIN ATENCIÓN QUERY CONTROL (Socket %d) ===", socket_qc);
     close(socket_qc);
     return NULL;
 }
@@ -775,61 +762,96 @@ void planificar_siguiente_query(void) {
         goto cleanup;
     }
 
-    if (workers_libres == 0) {
-        log_info(logger, "❌ No hay workers libres para asignar queries");
+    if (workers_libres == 0 && strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") != 0) {
+        log_info(logger, "❌ No hay workers libres para asignar queries (FIFO)");
         goto cleanup;
     }
 
     log_info(logger, "✅ Condiciones OK: %d queries listas, %d workers libres", 
              queries_ready, workers_libres);
     
-    t_worker* worker_seleccionado = NULL;
-    t_query* query_seleccionada = NULL;
+    // IMPORTANTE: Intentar asignar TODAS las queries posibles a workers libres
+    int queries_asignadas = 0;
     
-    // Algoritmo FIFO
-    if (strcmp(config_global->algoritmo_planificacion, "FIFO") == 0) {
-        log_info(logger, "🎯 Usando algoritmo FIFO");
+    while (list_size(lista_queries_ready) > 0 && workers_libres > 0) {
+        t_worker* worker_seleccionado = NULL;
+        t_query* query_seleccionada = NULL;
         
-        // 1. Buscar worker libre
-        worker_seleccionado = obtener_worker_libre();
-        if (worker_seleccionado == NULL) {
-            log_error(logger, "❌ FIFO: No se pudo encontrar worker libre");
-            goto cleanup;
-        }
-        
-        log_info(logger, "👷 Worker %d seleccionado (libre)", worker_seleccionado->worker_id);
-        
-        // 2. Tomar la primera query de la lista (FIFO)
-        if (list_size(lista_queries_ready) > 0) {
-            query_seleccionada = list_get(lista_queries_ready, 0);
-            list_remove(lista_queries_ready, 0);
+        // Algoritmo FIFO
+        if (strcmp(config_global->algoritmo_planificacion, "FIFO") == 0) {
+            log_info(logger, "🎯 Usando algoritmo FIFO");
             
-            log_info(logger, "📋 Query %d seleccionada para Worker %d", 
-                     query_seleccionada->query_id, worker_seleccionado->worker_id);
-        } else {
-            log_error(logger, "❌ No hay queries en lista_queries_ready");
-            goto cleanup;
+            // 1. Buscar worker libre
+            worker_seleccionado = obtener_worker_libre();
+            if (worker_seleccionado == NULL) {
+                log_info(logger, "❌ No hay más workers libres");
+                break;
+            }
+            
+            log_info(logger, "👷 Worker %d seleccionado (libre)", worker_seleccionado->worker_id);
+            
+            // 2. Tomar la primera query de la lista (FIFO)
+            if (list_size(lista_queries_ready) > 0) {
+                query_seleccionada = list_get(lista_queries_ready, 0);
+                list_remove(lista_queries_ready, 0);
+                
+                log_info(logger, "📋 Query %d seleccionada para Worker %d", 
+                         query_seleccionada->query_id, worker_seleccionado->worker_id);
+            }
+        } 
+        // Algoritmo PRIORIDADES
+        else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
+            log_info(logger, "🎯 Usando algoritmo PRIORIDADES");
+            
+            // 1. Obtener query de mayor prioridad (menor número)
+            query_seleccionada = obtener_query_mayor_prioridad();
+            
+            if (query_seleccionada == NULL) {
+                log_info(logger, "❌ No hay queries para asignar");
+                break;
+            }
+            
+            log_info(logger, "📋 Query %d seleccionada (prioridad: %d)", 
+                     query_seleccionada->query_id, query_seleccionada->prioridad);
+            
+            // 2. Buscar worker para la query (con posible desalojo)
+            worker_seleccionado = seleccionar_worker_prioridades(query_seleccionada);
+            
+            if (worker_seleccionado == NULL) {
+                log_info(logger, "❌ No hay worker disponible para Query %d", 
+                         query_seleccionada->query_id);
+                // Volver a agregar la query a READY
+                list_add(lista_queries_ready, query_seleccionada);
+                break;
+            }
+            
+            log_info(logger, "👷 Worker %d seleccionado para Query %d", 
+                     worker_seleccionado->worker_id, query_seleccionada->query_id);
+        } 
+        else {
+            log_error(logger, "❌ Algoritmo de planificación desconocido: %s", 
+                     config_global->algoritmo_planificacion);
+            break;
         }
-    } 
-    else {
-        log_error(logger, "❌ Algoritmo de planificación desconocido: %s", 
-                 config_global->algoritmo_planificacion);
-        goto cleanup;
+        
+        // ===== ASIGNAR QUERY A WORKER =====
+        if (worker_seleccionado != NULL && query_seleccionada != NULL) {
+            log_info(logger, "🔄 ASIGNANDO QUERY %d A WORKER %d", 
+                     query_seleccionada->query_id, worker_seleccionado->worker_id);
+            
+            // ENVIAR LA QUERY AL WORKER
+            enviar_query_a_worker(query_seleccionada, worker_seleccionado);
+            
+            log_info(logger, "✅ Query %d asignada exitosamente a Worker %d", 
+                     query_seleccionada->query_id, worker_seleccionado->worker_id);
+            
+            queries_asignadas++;
+            workers_libres--; // Reducir contador de workers libres
+        }
     }
     
-    // ===== ASIGNAR QUERY A WORKER =====
-    if (worker_seleccionado != NULL && query_seleccionada != NULL) {
-        log_info(logger, "🔄 ASIGNANDO QUERY %d A WORKER %d", 
-                 query_seleccionada->query_id, worker_seleccionado->worker_id);
-        
-        // ENVIAR LA QUERY AL WORKER
-        enviar_query_a_worker(query_seleccionada, worker_seleccionado);
-        
-        log_info(logger, "✅ Query %d asignada exitosamente a Worker %d", 
-                 query_seleccionada->query_id, worker_seleccionado->worker_id);
-    } else {
-        log_error(logger, "❌ Falló la asignación: worker=%p, query=%p", 
-                 worker_seleccionado, query_seleccionada);
+    if (queries_asignadas > 0) {
+        log_info(logger, "✅ %d queries asignadas en esta planificación", queries_asignadas);
     }
 
 cleanup:

@@ -226,15 +226,22 @@ void procesar_comando_query(char* comando) {
         return;
     }
     
-    // Buscar el archivo en múltiples ubicaciones
+    // Construir rutas dinámicamente usando el nombre del archivo proporcionado
+    char ruta_1[512], ruta_2[512], ruta_3[512], ruta_4[512], ruta_5[512];
+    
+    snprintf(ruta_1, sizeof(ruta_1), "../utils/pruebas/%s", archivo);
+    snprintf(ruta_2, sizeof(ruta_2), "../../utils/pruebas/%s", archivo);
+    snprintf(ruta_3, sizeof(ruta_3), "../../../utils/pruebas/%s", archivo);
+    snprintf(ruta_4, sizeof(ruta_4), "utils/pruebas/%s", archivo);
+    snprintf(ruta_5, sizeof(ruta_5), "../%s", archivo);
+    
     char* ubicaciones[] = {
-        archivo,                            // Ruta original
-        "../utils/pruebas/query_ejemplo",   // Desde bin/ hacia utils/pruebas/
-        "../../utils/pruebas/query_ejemplo", // Desde query_control/ hacia utils/pruebas/
-        "../../../utils/pruebas/query_ejemplo", // Desde tp-2025-2c-azotadores/
-        "utils/pruebas/query_ejemplo",      // Ruta relativa
-        "../query_ejemplo",                 // Un nivel arriba desde bin/
-        "query_ejemplo",                    // En directorio actual
+        archivo,                // Ruta original (puede ser ruta completa)
+        ruta_1,                 // Desde bin/ hacia utils/pruebas/
+        ruta_2,                 // Desde query_control/ hacia utils/pruebas/
+        ruta_3,                 // Desde tp-2025-2c-azotadores/
+        ruta_4,                 // Ruta relativa desde raíz
+        ruta_5,                 // Un nivel arriba desde bin/
         NULL
     };
     
