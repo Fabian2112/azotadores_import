@@ -15,6 +15,7 @@ pthread_mutex_t mutex_workers;
 pthread_mutex_t mutex_planificacion;
 pthread_t hilo_aging;
 bool sistema_activo = true;
+t_list* lista_todas_queries = NULL;  // Lista para todas las queries
 
 // FUNCIONES AUXILIARES
 void* proceso_aging(void* args) {
@@ -120,6 +121,20 @@ void actualizar_prioridad_query(t_query* query, int nueva_prioridad) {
 }
 
 void enviar_query_a_worker(t_query* query, t_worker* worker) {
+    log_info(logger, "📤 ENVIANDO QUERY %d AL WORKER %d", query->query_id, worker->worker_id);
+    
+    // Verificar que el worker esté conectado
+    if (!worker->conectado) {
+        log_error(logger, "❌ Worker %d no está conectado", worker->worker_id);
+        return;
+    }
+    
+    // Verificar socket
+    if (worker->socket_worker <= 0) {
+        log_error(logger, "❌ Socket inválido del Worker %d: %d", worker->worker_id, worker->socket_worker);
+        return;
+    }
+    
     enviar_query_a_ejecutar(worker, query);
     
     mover_query_a_exec(query, worker->worker_id);
@@ -127,6 +142,8 @@ void enviar_query_a_worker(t_query* query, t_worker* worker) {
     worker->query_actual = query->query_id;
     
     logging_envio_query(query, worker->worker_id);
+    
+    log_info(logger, "✅ Query %d enviada exitosamente al Worker %d", query->query_id, worker->worker_id);
 }
 
 void desalojar_query_de_worker(t_worker* worker, const char* motivo) {
@@ -170,6 +187,41 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo) {
     worker->query_actual = -1;
 }
 
+void debug_mostrar_estado_queries(void) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    log_info(logger, "=== DEBUG: ESTADO COMPLETO DE QUERIES ===");
+    log_info(logger, "Queries en READY: %d", list_size(lista_queries_ready));
+    log_info(logger, "Queries totales: %d", list_size(lista_todas_queries));
+    
+    // Mostrar queries en READY con más detalle
+    if (list_size(lista_queries_ready) > 0) {
+        log_info(logger, "--- QUERIES EN READY ---");
+        for (int i = 0; i < list_size(lista_queries_ready); i++) {
+            t_query* q = list_get(lista_queries_ready, i);
+            log_info(logger, "  [%d] Query %d: path='%s', prioridad=%d, estado=%d, worker=%d", 
+                     i, q->query_id, q->path_query, q->prioridad, q->estado, q->worker_asignado);
+        }
+    } else {
+        log_info(logger, "--- NO HAY QUERIES EN READY ---");
+    }
+    
+    // Mostrar todas las queries globales
+    if (list_size(lista_todas_queries) > 0) {
+        log_info(logger, "--- TODAS LAS QUERIES ---");
+        for (int i = 0; i < list_size(lista_todas_queries); i++) {
+            t_query* q = list_get(lista_todas_queries, i);
+            log_info(logger, "  [%d] Query %d: path='%s', prioridad=%d, estado=%d, worker=%d", 
+                     i, q->query_id, q->path_query, q->prioridad, q->estado, q->worker_asignado);
+        }
+    } else {
+        log_info(logger, "--- NO HAY QUERIES GLOBALES ---");
+    }
+    
+    log_info(logger, "=== FIN DEBUG ===");
+    
+    pthread_mutex_unlock(&mutex_queries);
+}
 
 // INICIALIZACION Y CLEANUP
 t_config_master* cargar_configuracion_master(char* path_config) {
@@ -272,18 +324,28 @@ void inicializar_estructuras_master(void) {
     lista_queries_ready = list_create();
     lista_workers = list_create();
     cola_queries_ready = queue_create();
+    lista_todas_queries = list_create();
+    
+    log_info(logger, "Estructuras inicializadas:");
+    log_info(logger, "   - lista_queries_ready: %p", lista_queries_ready);
+    log_info(logger, "   - lista_todas_queries: %p", lista_todas_queries);
+    log_info(logger, "   - lista_workers: %p", lista_workers);
     
     pthread_mutex_init(&mutex_queries, NULL);
     pthread_mutex_init(&mutex_workers, NULL);
     pthread_mutex_init(&mutex_planificacion, NULL);
     
+    log_info(logger, "Mutex inicializados");
     log_info(logger, "Estructuras del Master inicializadas");
 }
 
 void destruir_estructuras_master(void) {
-    pthread_mutex_lock(&mutex_queries);
+pthread_mutex_lock(&mutex_queries);
     if (lista_queries_ready != NULL) {
         list_destroy_and_destroy_elements(lista_queries_ready, (void*)eliminar_query);
+    }
+    if (lista_todas_queries != NULL) { 
+        list_destroy_and_destroy_elements(lista_todas_queries, (void*)eliminar_query);
     }
     if (cola_queries_ready != NULL) {
         queue_destroy(cola_queries_ready);
@@ -400,48 +462,57 @@ void* atender_query_control(void* args) {
         int prioridad = 0;
 
         // Recibir solicitud de Query Control
+        log_info(logger, "🔄 Esperando solicitud de Query Control...");
         recibir_solicitud_query_control(socket_qc, &path_query, &prioridad);
         
         if (path_query == NULL) {
-            log_warning(logger, "Query Control cerró la conexión");
+            log_warning(logger, "Query Control cerró la conexión o error al recibir");
             break;
         }
 
-        log_info(logger, "Query recibida - Path: %s, Prioridad: %d", path_query, prioridad);
+        log_info(logger, "📨 Query recibida - Path: %s, Prioridad: %d", path_query, prioridad);
         
         // Crear nueva query
-        pthread_mutex_lock(&mutex_queries);
+        log_info(logger, "🔧 Creando nueva query...");
         t_query* nueva_query = crear_query(path_query, prioridad, socket_qc);
-        pthread_mutex_unlock(&mutex_queries);
         
         free(path_query);
         
         if (nueva_query == NULL) {
-            log_error(logger, "Error al crear query");
+            log_error(logger, "❌ Error al crear query");
             continue;
         }
         
-        log_info(logger, "Query creada - ID: %d", nueva_query->query_id);
+        log_info(logger, "✅ Query creada - ID: %d", nueva_query->query_id);
 
         // Log de conexión
         logging_conexion_query_control(nueva_query);
         
         // Agregar a ready y planificar
+        log_info(logger, "📥 Agregando Query %d a lista READY...", nueva_query->query_id);
         agregar_query_a_ready(nueva_query);
-        log_info(logger, "Query %d agregada a lista READY", nueva_query->query_id);
+        
+        // Verificar que se agregó correctamente
+        pthread_mutex_lock(&mutex_queries);
+        int total_queries = list_size(lista_queries_ready);
+        pthread_mutex_unlock(&mutex_queries);
+        
+        log_info(logger, "📊 Query %d agregada a READY. Total queries en READY: %d", 
+                 nueva_query->query_id, total_queries);
 
         // Planificar inmediatamente
-        log_info(logger, "Iniciando planificación para Query %d", nueva_query->query_id);
+        log_info(logger, "🚀 Iniciando planificación para Query %d", nueva_query->query_id);
         planificar_siguiente_query();
 
         // ESPERAR A QUE LA QUERY TERMINE
+        log_info(logger, "⏳ Esperando finalización de Query %d...", nueva_query->query_id);
         while (true) {
             pthread_mutex_lock(&mutex_queries);
             t_query* query_actual = buscar_query_por_id(nueva_query->query_id);
             
             if (query_actual == NULL || query_actual->estado == QUERY_EXIT) {
                 pthread_mutex_unlock(&mutex_queries);
-                log_info(logger, "Query %d finalizada", nueva_query->query_id);
+                log_info(logger, "🏁 Query %d finalizada", nueva_query->query_id);
                 break;
             }
             pthread_mutex_unlock(&mutex_queries);
@@ -455,6 +526,59 @@ void* atender_query_control(void* args) {
     log_info(logger, "=== FIN ATENCIÓN QUERY CONTROL ===");
     close(socket_qc);
     return NULL;
+}
+
+t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
+    log_info(logger, "🔧 CREAR_QUERY - Iniciando creación...");
+    log_info(logger, "   - Path: '%s'", path_query);
+    log_info(logger, "   - Prioridad: %d", prioridad);
+    log_info(logger, "   - Socket QC: %d", socket_qc);
+    
+    t_query* query = malloc(sizeof(t_query));
+    if (query == NULL) {
+        log_error(logger, "❌ Error al allocar memoria para query");
+        return NULL;
+    }
+    log_info(logger, "   - Memoria allocada para query struct");
+    
+    query->query_id = contador_query_id++;
+    query->prioridad = prioridad;
+    query->prioridad_original = prioridad;
+    
+    log_info(logger, "   - Query ID asignado: %d", query->query_id);
+    
+    // Copiar path
+    query->path_query = strdup(path_query);
+    if (query->path_query == NULL) {
+        log_error(logger, "❌ Error al copiar path_query");
+        free(query);
+        return NULL;
+    }
+    log_info(logger, "   - Path copiado: '%s'", query->path_query);
+    
+    query->socket_query_control = socket_qc;
+    query->worker_asignado = -1;
+    query->estado = QUERY_READY;
+    query->pc = 0;
+    query->ciclos_en_ready = 0;
+    query->cancelada = false;
+
+    log_info(logger, "   - Campos inicializados");
+
+    // AGREGAR A LISTA GLOBAL
+    pthread_mutex_lock(&mutex_queries);
+    log_info(logger, "   - Mutex queries adquirido");
+    
+    list_add(lista_todas_queries, query);
+    int total_queries_global = list_size(lista_todas_queries);
+    
+    pthread_mutex_unlock(&mutex_queries);
+    log_info(logger, "   - Mutex queries liberado");
+    
+    log_info(logger, "✅ Query %d creada exitosamente - Path: '%s', Prioridad: %d, Total queries global: %d", 
+             query->query_id, query->path_query, query->prioridad, total_queries_global);
+    
+    return query;
 }
 
 void* atender_worker(void* args) {
@@ -515,13 +639,11 @@ void* atender_worker(void* args) {
     pthread_mutex_lock(&mutex_workers);
     t_worker* worker = crear_worker(socket_worker);
     
-    // Asignar el ID recibido (convertir a número si es posible)
+    // Asignar el ID recibido
     if (worker_id != NULL) {
-        // Intentar convertir el string a número para el worker_id interno
         int id_numerico = atoi(worker_id);
         if (id_numerico > 0) {
             worker->worker_id = id_numerico;
-            // Actualizar contador si es necesario
             if (id_numerico >= contador_worker_id) {
                 contador_worker_id = id_numerico + 1;
             }
@@ -536,7 +658,8 @@ void* atender_worker(void* args) {
     // Log de conexión
     logging_conexion_worker(worker);
     
-    // Intentar planificar siguiente query
+    // 🔥 FORZAR PLANIFICACIÓN INMEDIATA AL CONECTAR WORKER
+    log_info(logger, "🔄 Worker conectado - Ejecutando planificación inmediata");
     planificar_siguiente_query();
     
     // Procesar mensajes del worker
@@ -563,28 +686,50 @@ void* atender_worker(void* args) {
     return NULL;
 }
 
-t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
-    t_query* query = malloc(sizeof(t_query));
-    
-    query->query_id = contador_query_id++;
-    query->prioridad = prioridad;
-    query->prioridad_original = prioridad;
-    query->path_query = strdup(path_query);
-    query->socket_query_control = socket_qc;
-    query->worker_asignado = -1;
-    query->estado = QUERY_READY;
-    query->pc = 0;
-    query->ciclos_en_ready = 0; // Inicializar contador de ciclos
-    query->cancelada = false;
-    
-    return query;
-}
-
 void agregar_query_a_ready(t_query* query) {
+    log_info(logger, "📥 AGREGAR_QUERY_A_READY - Iniciando para Query %d", query->query_id);
+    
     pthread_mutex_lock(&mutex_queries);
-    query->ciclos_en_ready = 0; // Reiniciar al agregar
-    list_add(lista_queries_ready, query);
+    log_info(logger, "   - Mutex queries adquirido en agregar_query_a_ready");
+    
+    // Verificar estado actual de la lista
+    int queries_antes = list_size(lista_queries_ready);
+    log_info(logger, "   - Queries en READY antes: %d", queries_antes);
+    
+    // Verificar que la query no esté ya en la lista
+    bool ya_existe = false;
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        if (q->query_id == query->query_id) {
+            ya_existe = true;
+            break;
+        }
+    }
+    
+    if (ya_existe) {
+        log_warning(logger, "   - Query %d ya está en lista_queries_ready", query->query_id);
+    } else {
+        query->ciclos_en_ready = 0;
+        list_add(lista_queries_ready, query);
+        log_info(logger, "   - Query agregada a lista_queries_ready");
+    }
+    
+    // Verificar que se agregó
+    int queries_despues = list_size(lista_queries_ready);
+    log_info(logger, "   - Queries en READY después: %d", queries_despues);
+    
+    if (queries_despues > queries_antes) {
+        log_info(logger, "✅ Query %d agregada exitosamente a READY", query->query_id);
+    } else {
+        log_error(logger, "❌ Query %d NO se agregó a READY", query->query_id);
+    }
+    
     pthread_mutex_unlock(&mutex_queries);
+    log_info(logger, "   - Mutex queries liberado en agregar_query_a_ready");
+    
+    // Asegurar que se llama a planificación
+    log_info(logger, "🔄 Llamando a planificar_siguiente_query...");
+    planificar_siguiente_query();
 }
 
 void mover_query_a_exec(t_query* query, int worker_id) {
@@ -596,136 +741,99 @@ void mover_query_a_exec(t_query* query, int worker_id) {
 }
 
 void planificar_siguiente_query(void) {
+    log_info(logger, "🚀 INICIANDO PLANIFICACIÓN - Buscando query para ejecutar");
+
     pthread_mutex_lock(&mutex_planificacion);
+    
+    // Mostrar estado actual
+    debug_mostrar_estado_queries();
+    
     pthread_mutex_lock(&mutex_queries);
     pthread_mutex_lock(&mutex_workers);
 
-    // Log solo en DEBUG para evitar spam
-    if (list_size(lista_queries_ready) > 0 || list_size(lista_workers) > 0) {
-        log_debug(logger, "=== INICIANDO PLANIFICACIÓN ===");
-        log_debug(logger, "Queries en READY: %d", list_size(lista_queries_ready));
-        log_debug(logger, "Workers totales: %d", list_size(lista_workers));
-        
-        int workers_libres = 0;
-        int workers_ocupados = 0;
-        for (int i = 0; i < list_size(lista_workers); i++) {
-            t_worker* w = list_get(lista_workers, i);
-            if (w->ocupado) workers_ocupados++;
-            else workers_libres++;
-        }
-        log_debug(logger, "Workers libres: %d, ocupados: %d", workers_libres, workers_ocupados);
+    // LOG DETALLADO DEL ESTADO ACTUAL
+    int queries_ready = list_size(lista_queries_ready);
+    int workers_total = list_size(lista_workers);
+    int workers_libres = 0;
+    
+    log_info(logger, "📊 ESTADO ACTUAL PARA PLANIFICACIÓN:");
+    log_info(logger, "   - Queries en READY: %d", queries_ready);
+    log_info(logger, "   - Workers totales: %d", workers_total);
+
+    // Contar workers libres y mostrar estado
+    for (int i = 0; i < workers_total; i++) {
+        t_worker* w = list_get(lista_workers, i);
+        log_info(logger, "   - Worker %d: ocupado=%d, conectado=%d, query_actual=%d", 
+                 w->worker_id, w->ocupado, w->conectado, w->query_actual);
+        if (!w->ocupado && w->conectado) workers_libres++;
+    }
+    log_info(logger, "   - Workers libres: %d", workers_libres);
+
+    // VERIFICAR CONDICIONES BÁSICAS
+    if (queries_ready == 0) {
+        log_info(logger, "❌ No hay queries en READY para planificar");
+        goto cleanup;
     }
 
-    if (list_is_empty(lista_queries_ready)) {
-        log_debug(logger, "No hay queries en READY para planificar");
-        pthread_mutex_unlock(&mutex_workers);
-        pthread_mutex_unlock(&mutex_queries);
-        pthread_mutex_unlock(&mutex_planificacion);
-        return;
+    if (workers_libres == 0) {
+        log_info(logger, "❌ No hay workers libres para asignar queries");
+        goto cleanup;
     }
+
+    log_info(logger, "✅ Condiciones OK: %d queries listas, %d workers libres", 
+             queries_ready, workers_libres);
     
     t_worker* worker_seleccionado = NULL;
     t_query* query_seleccionada = NULL;
     
     // Algoritmo FIFO
     if (strcmp(config_global->algoritmo_planificacion, "FIFO") == 0) {
-        log_info(logger, "Usando algoritmo FIFO");
+        log_info(logger, "🎯 Usando algoritmo FIFO");
+        
         // 1. Buscar worker libre
         worker_seleccionado = obtener_worker_libre();
-        if (worker_seleccionado != NULL && !list_is_empty(lista_queries_ready)) {
-            // 2. Tomar la primera query de la cola (orden de llegada)
+        if (worker_seleccionado == NULL) {
+            log_error(logger, "❌ FIFO: No se pudo encontrar worker libre");
+            goto cleanup;
+        }
+        
+        log_info(logger, "👷 Worker %d seleccionado (libre)", worker_seleccionado->worker_id);
+        
+        // 2. Tomar la primera query de la lista (FIFO)
+        if (list_size(lista_queries_ready) > 0) {
             query_seleccionada = list_get(lista_queries_ready, 0);
             list_remove(lista_queries_ready, 0);
-            log_info(logger, "FIFO: Query %d asignada a Worker %d (libre)", query_seleccionada->query_id, worker_seleccionado->worker_id);
+            
+            log_info(logger, "📋 Query %d seleccionada para Worker %d", 
+                     query_seleccionada->query_id, worker_seleccionado->worker_id);
         } else {
-            log_info(logger, "FIFO: No hay workers libres - Query permanece en READY");
+            log_error(logger, "❌ No hay queries en lista_queries_ready");
+            goto cleanup;
         }
     } 
-    // Algoritmo Prioridades con Desalojo y Aging
-    else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
-        log_info(logger, "Usando algoritmo PRIORIDADES");
-        
-        // 1. Obtener query con mayor prioridad (menor número)
-        query_seleccionada = obtener_query_mayor_prioridad();
-        
-        if (query_seleccionada == NULL) {
-            log_warning(logger, "No se pudo seleccionar query con prioridad");
-            pthread_mutex_unlock(&mutex_workers);
-            pthread_mutex_unlock(&mutex_queries);
-            pthread_mutex_unlock(&mutex_planificacion);
-            return;
-        }
-        
-        log_info(logger, "Query %d seleccionada (prioridad: %d)", 
-                 query_seleccionada->query_id, query_seleccionada->prioridad);
-        
-        // 2. Buscar worker libre primero
-        worker_seleccionado = obtener_worker_libre();
-        
-        if (worker_seleccionado != NULL) {
-            log_info(logger, "PRIORIDADES: Worker %d está libre", worker_seleccionado->worker_id);
-        } else {
-            // 3. No hay workers libres - Buscar worker con query de MENOR prioridad
-            log_info(logger, "PRIORIDADES: No hay workers libres - Evaluando desalojo...");
-            
-            t_worker* worker_menor_prioridad = obtener_worker_con_menor_prioridad();
-            
-            if (worker_menor_prioridad != NULL) {
-                t_query* query_actual = buscar_query_por_id(worker_menor_prioridad->query_actual);
-                
-                if (query_actual != NULL) {
-                    log_info(logger, "Worker %d ejecuta Query %d (prioridad: %d)", 
-                             worker_menor_prioridad->worker_id, 
-                             query_actual->query_id, 
-                             query_actual->prioridad);
-                    
-                    // 4. Comparar prioridades (menor número = mayor prioridad)
-                    if (query_seleccionada->prioridad < query_actual->prioridad) {
-                        // La nueva query tiene MAYOR prioridad → DESALOJAR
-                        log_info(logger, "DESALOJO: Query %d (prio %d) desaloja a Query %d (prio %d)", 
-                                 query_seleccionada->query_id, query_seleccionada->prioridad,
-                                 query_actual->query_id, query_actual->prioridad);
-                        
-                        desalojar_query_de_worker(worker_menor_prioridad, "PRIORIDAD");
-                        worker_seleccionado = worker_menor_prioridad;
-                    } else {
-                        // La nueva query tiene MENOR o IGUAL prioridad → NO desalojar
-                        log_info(logger, "NO DESALOJO: Query %d (prio %d) NO desaloja a Query %d (prio %d)", 
-                                 query_seleccionada->query_id, query_seleccionada->prioridad,
-                                 query_actual->query_id, query_actual->prioridad);
-                        log_info(logger, "Query %d vuelve a READY - Esperará hasta que haya worker libre", 
-                                 query_seleccionada->query_id);
-                        
-                        // Devolver la query a READY
-                        list_add(lista_queries_ready, query_seleccionada);
-                        worker_seleccionado = NULL;
-                    }
-                }
-            } else {
-                log_warning(logger, "No hay workers disponibles para desalojar");
-                // Devolver query a READY
-                list_add(lista_queries_ready, query_seleccionada);
-                worker_seleccionado = NULL;
-            }
-        }
+    else {
+        log_error(logger, "❌ Algoritmo de planificación desconocido: %s", 
+                 config_global->algoritmo_planificacion);
+        goto cleanup;
     }
     
     // ===== ASIGNAR QUERY A WORKER =====
     if (worker_seleccionado != NULL && query_seleccionada != NULL) {
-        log_info(logger, "╔══════════════════════════════════════╗");
-        log_info(logger, "║     ASIGNACIÓN DE QUERY A WORKER     ║");
-        log_info(logger, "║ Query ID:    %-33d ║", query_seleccionada->query_id);
-        log_info(logger, "║ Worker ID:   %-33d ║", worker_seleccionado->worker_id);
-        log_info(logger, "║ Prioridad:   %-33d ║", query_seleccionada->prioridad);
-        log_info(logger, "║ Path:        %-33s ║", query_seleccionada->path_query);
-        log_info(logger, "╚══════════════════════════════════════╝");
+        log_info(logger, "🔄 ASIGNANDO QUERY %d A WORKER %d", 
+                 query_seleccionada->query_id, worker_seleccionado->worker_id);
         
+        // ENVIAR LA QUERY AL WORKER
         enviar_query_a_worker(query_seleccionada, worker_seleccionado);
+        
+        log_info(logger, "✅ Query %d asignada exitosamente a Worker %d", 
+                 query_seleccionada->query_id, worker_seleccionado->worker_id);
     } else {
-        log_debug(logger, "No se pudo realizar ninguna asignación en esta planificación");
+        log_error(logger, "❌ Falló la asignación: worker=%p, query=%p", 
+                 worker_seleccionado, query_seleccionada);
     }
-    
-    log_debug(logger, "=== FIN PLANIFICACIÓN ===");
+
+cleanup:
+    log_info(logger, "🏁 FIN PLANIFICACIÓN");
     
     pthread_mutex_unlock(&mutex_workers);
     pthread_mutex_unlock(&mutex_queries);
@@ -734,11 +842,29 @@ void planificar_siguiente_query(void) {
 
 void finalizar_query(t_query* query, const char* motivo) {
     query->estado = QUERY_EXIT;
-    enviar_finalizacion_a_query_control(query->socket_query_control, motivo);
+    
+    // Verificar que el socket del Query Control sigue conectado
+    if (query->socket_query_control != -1) {
+        // Verificar si el socket sigue válido
+        struct stat socket_stat;
+        if (fstat(query->socket_query_control, &socket_stat) == 0) {
+            // Socket válido, enviar finalización
+            enviar_finalizacion_a_query_control(query->socket_query_control, motivo);
+            log_info(logger, "Finalización enviada a Query Control para query %d: %s", 
+                     query->query_id, motivo);
+        } else {
+            log_info(logger, "Query Control desconectado, no se envía finalización para query %d", 
+                     query->query_id);
+        }
+    } else {
+        log_warning(logger, "Query %d no tiene socket de Query Control asociado", query->query_id);
+    }
     
     if (query->worker_asignado != -1) {
         logging_finalizacion_query(query->query_id, query->worker_asignado);
     }
+    
+    // NO se elimina la query de lista_todas_queries inmediatamente (podría necesitarse para logs o estadísticas)
 }
 
 void cancelar_query(t_query* query) {
@@ -756,12 +882,17 @@ void cancelar_query(t_query* query) {
 }
 
 t_query* buscar_query_por_id(int query_id) {
-    for (int i = 0; i < list_size(lista_queries_ready); i++) {
-        t_query* query = list_get(lista_queries_ready, i);
+    pthread_mutex_lock(&mutex_queries);
+    
+    for (int i = 0; i < list_size(lista_todas_queries); i++) {
+        t_query* query = list_get(lista_todas_queries, i);
         if (query->query_id == query_id) {
+            pthread_mutex_unlock(&mutex_queries);
             return query;
         }
     }
+    
+    pthread_mutex_unlock(&mutex_queries);
     return NULL;
 }
 
@@ -777,6 +908,12 @@ t_query* buscar_query_por_socket(int socket_qc) {
 
 void eliminar_query(t_query* query) {
     if (query != NULL) {
+        // Remover de todas las listas
+        pthread_mutex_lock(&mutex_queries);
+        list_remove_element(lista_queries_ready, query);
+        list_remove_element(lista_todas_queries, query);
+        pthread_mutex_unlock(&mutex_queries);
+        
         if (query->path_query != NULL) {
             free(query->path_query);
         }
@@ -804,13 +941,21 @@ void agregar_worker(t_worker* worker) {
 }
 
 t_worker* obtener_worker_libre(void) {
+    log_info(logger, "🔍 Buscando worker libre...");
+    
     for (int i = 0; i < list_size(lista_workers); i++) {
         t_worker* worker = list_get(lista_workers, i);
+        
         if (!worker->ocupado && worker->conectado) {
-            log_debug(logger, "Worker %d está libre", worker->worker_id);
+            log_info(logger, "Worker %d encontrado (libre y conectado)", worker->worker_id);
             return worker;
+        } else {
+            log_debug(logger, "Worker %d no disponible (ocupado=%d, conectado=%d)", 
+                     worker->worker_id, worker->ocupado, worker->conectado);
         }
     }
+    
+    log_info(logger, " No se encontraron workers libres");
     return NULL;
 }
 
@@ -875,141 +1020,203 @@ t_worker* buscar_worker_por_id(int worker_id) {
     return NULL;
 }
 
+// Función para manejar desconexión de Query Control
+void manejar_desconexion_query_control(int socket_qc) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    // Buscar todas las queries de este Query Control
+    for (int i = list_size(lista_queries_ready) - 1; i >= 0; i--) {
+        t_query* query = list_get(lista_queries_ready, i);
+        if (query->socket_query_control == socket_qc) {
+            log_info(logger, "Cancelando query %d por desconexión de Query Control", 
+                     query->query_id);
+            cancelar_query(query);
+        }
+    }
+    
+    pthread_mutex_unlock(&mutex_queries);
+}
+
+
+void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, uint32_t size_datos, char* datos) {
+    printf("\n");
+    printf("╔═════════════════════════════════════════════════╗\n");
+    printf("║         RESULTADO READ - MASTER                 ║\n");
+    printf("╠═════════════════════════════════════════════════╣\n");
+    printf("║ Query ID:  %-36u ║\n", query_id);
+    printf("║ Worker ID: %-36d ║\n", worker_id);
+    printf("║ Tamaño:    %-36u ║\n", size_datos);
+    printf("╠═════════════════════════════════════════════════╣\n");
+    printf("║ Datos leídos:                                   ║\n");
+    
+    size_t len_datos = strlen(datos);
+    if (len_datos <= 46) {
+        printf("║ '%s'%-*s║\n", datos, (int)(46 - len_datos), "");
+    } else {
+        printf("║ '%.43s...'%-*s║\n", datos, 0, "");
+    }
+    
+    printf("╚═════════════════════════════════════════════════╝\n");
+    printf("\n");
+}
+
+void procesar_mensaje_lectura(t_worker* worker) {
+    // Consumir el paquete que contiene query_id
+    t_list* elementos = recibir_paquete(logger, worker->socket_worker);
+    
+    if (elementos == NULL || list_size(elementos) == 0) {
+        log_error(logger, "Error al recibir paquete MENSAJE_LECTURA del Worker %d", worker->worker_id);
+        if (elementos) list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    
+    // Extraer query_id del primer elemento
+    uint32_t query_id_notif;
+    void* elem = list_get(elementos, 0);
+    memcpy(&query_id_notif, elem, sizeof(uint32_t));
+    
+    log_info(logger, "Worker %d notifica inicio de operación READ - Query %u", 
+             worker->worker_id, query_id_notif);
+    
+    list_destroy_and_destroy_elements(elementos, free);
+}
+
+void procesar_resultado_read(t_worker* worker) {
+    log_info(logger, "Procesando resultado de READ del Worker %d", worker->worker_id);
+    
+    // Recibir lista de elementos
+    t_list* elementos = recibir_paquete(logger, worker->socket_worker);
+    
+    if (elementos == NULL || list_size(elementos) < 3) {
+        log_error(logger, "Error al recibir elementos de RESULTADO_READ del Worker %d", worker->worker_id);
+        if (elementos) list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    
+    // Parsear elementos: [query_id, size, datos]
+    uint32_t query_id_recibido;
+    void* elem0 = list_get(elementos, 0);
+    memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
+    
+    uint32_t size_datos;
+    void* elem1 = list_get(elementos, 1);
+    memcpy(&size_datos, elem1, sizeof(uint32_t));
+    
+    char* datos_leidos = (char*)list_get(elementos, 2);
+    
+    // Validar datos recibidos
+    if (size_datos == 0 || datos_leidos == NULL) {
+        log_error(logger, "Datos READ inválidos del Worker %d", worker->worker_id);
+        list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    
+    // Copiar datos para procesamiento seguro
+    char* datos_copia = malloc(size_datos + 1);
+    if (datos_copia == NULL) {
+        log_error(logger, "Error al allocar memoria para datos READ");
+        list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    
+    memcpy(datos_copia, datos_leidos, size_datos);
+    datos_copia[size_datos] = '\0';
+    
+    // Mostrar resultado en consola
+    mostrar_resultado_read_consola(query_id_recibido, worker->worker_id, size_datos, datos_copia);
+    
+    log_info(logger, "✓ READ completado - Query %u | Worker %d | Tamaño: %u bytes", 
+             query_id_recibido, worker->worker_id, size_datos);
+    
+    free(datos_copia);
+    list_destroy_and_destroy_elements(elementos, free);
+}
+
+
+void procesar_end_worker(t_worker* worker) {
+    log_info(logger, "Worker %d envió END para query %d", worker->worker_id, worker->query_actual);
+    
+    pthread_mutex_lock(&mutex_queries);
+    
+    t_query* query = buscar_query_por_id(worker->query_actual);
+    
+    if (query != NULL) {
+        // Verificar que la query pertenece a este worker
+        if (query->worker_asignado == worker->worker_id) {
+            log_info(logger, "Query %d encontrada, finalizando por END", query->query_id);
+            
+            // Finalizar la query exitosamente
+            finalizar_query(query, "Query finalizada con END");
+            
+            // Remover de lista_queries_ready si está ahí
+            list_remove_element(lista_queries_ready, query);
+            
+            log_info(logger, "Query %d finalizada por END del Worker %d", 
+                    query->query_id, worker->worker_id);
+        } else {
+            log_warning(logger, "Query %d no está asignada al Worker %d", 
+                    query->query_id, worker->worker_id);
+        }
+    } else {
+        log_error(logger, "END recibido para query no encontrada: %d", worker->query_actual);
+        debug_mostrar_estado_queries();
+    }
+    
+    // Siempre liberar el worker
+    worker->ocupado = false;
+    worker->query_actual = -1;
+    
+    pthread_mutex_unlock(&mutex_queries);
+    
+    // Planificar siguiente query
+    planificar_siguiente_query();
+}
+
+
 void procesar_mensajes_worker(t_worker* worker) {
     bool seguir_procesando = true;
     
     while (seguir_procesando && worker->conectado) {
-        // Usar peek para ver si hay datos sin bloquear
-        int bytes_disponibles;
-        if (ioctl(worker->socket_worker, FIONREAD, &bytes_disponibles) == 0) {
-            if (bytes_disponibles == 0) {
-                usleep(100000); // 100ms
-                continue;
-            }
-        }
-        
-        // Recibir código de operación primero
         op_code cod_op;
         ssize_t bytes = recv(worker->socket_worker, &cod_op, sizeof(op_code), MSG_WAITALL);
         
         if (bytes <= 0) {
             log_warning(logger, "Worker %d desconectado", worker->worker_id);
-            seguir_procesando = false;
             break;
+        }
+
+        // Validación robusta del código de operación
+        if (cod_op == 0 || cod_op > 500) {
+            log_error(logger, "Código de operación inválido del Worker %d: %d", 
+                     worker->worker_id, cod_op);
+            continue;
         }
         
         log_info(logger, "Recibido cod_op: %d del Worker %d", cod_op, worker->worker_id);
         
-        // Procesar según el código de operación
         switch (cod_op) {
-            case MENSAJE_LECTURA: {
-                // Notificación de inicio de lectura (303)
-                // IMPORTANTE: Consumir el resto del paquete que contiene query_id
-                t_list* elementos = recibir_paquete(logger, worker->socket_worker);
-                
-                if (elementos != NULL && list_size(elementos) > 0) {
-                    // Extraer query_id del primer elemento
-                    uint32_t query_id_notif;
-                    void* elem = list_get(elementos, 0);
-                    memcpy(&query_id_notif, elem, sizeof(uint32_t));
-                    
-                    log_info(logger, "Worker %d notifica inicio de operación READ - Query %u", 
-                             worker->worker_id, query_id_notif);
-                    
-                    list_destroy_and_destroy_elements(elementos, free);
-                } else {
-                    log_info(logger, "Worker %d notifica inicio de operación READ - Query %d", 
-                             worker->worker_id, worker->query_actual);
-                    if (elementos) list_destroy_and_destroy_elements(elementos, free);
-                }
+            case MENSAJE_LECTURA:
+                procesar_mensaje_lectura(worker);
                 break;
-            }
                 
-            case RESULTADO_READ: {
-                // Resultado completo del READ (210)
-                log_info(logger, "Procesando resultado de READ del Worker %d", worker->worker_id);
-                
-                // Recibir usando recibir_paquete() para obtener lista de elementos
-                t_list* elementos = recibir_paquete(logger, worker->socket_worker);
-                
-                if (elementos == NULL || list_size(elementos) < 3) {
-                    log_error(logger, "Error al recibir elementos de RESULTADO_READ");
-                    if (elementos) list_destroy_and_destroy_elements(elementos, free);
-                    break;
-                }
-                
-                // Parsear elementos: [query_id, size, datos]
-                // Elemento 0: query_id (4 bytes)
-                uint32_t query_id_recibido;
-                void* elem0 = list_get(elementos, 0);
-                memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
-                
-                // Elemento 1: size (4 bytes)
-                uint32_t size_datos;
-                void* elem1 = list_get(elementos, 1);
-                memcpy(&size_datos, elem1, sizeof(uint32_t));
-                
-                // Elemento 2: datos (size bytes)
-                char* datos_leidos = (char*)list_get(elementos, 2);
-                
-                // Validar
-                if (size_datos == 0 || datos_leidos == NULL) {
-                    log_error(logger, "Datos READ inválidos");
-                    list_destroy_and_destroy_elements(elementos, free);
-                    break;
-                }
-                
-                // Copiar datos antes de liberar la lista
-                char* datos_copia = malloc(size_datos + 1);
-                if (datos_copia) {
-                    memcpy(datos_copia, datos_leidos, size_datos);
-                    datos_copia[size_datos] = '\0';
-                    
-                    // ===== MOSTRAR RESULTADO EN CONSOLA DEL MASTER =====
-                    printf("\n");
-                    printf("╔═════════════════════════════════════════════════╗\n");
-                    printf("║         RESULTADO READ - MASTER                 ║\n");
-                    printf("╠═════════════════════════════════════════════════╣\n");
-                    printf("║ Query ID:  %-36u ║\n", query_id_recibido);
-                    printf("║ Worker ID: %-36d ║\n", worker->worker_id);
-                    printf("║ Tamaño:    %-36u ║\n", size_datos);
-                    printf("╠═════════════════════════════════════════════════╣\n");
-                    printf("║ Datos leídos:                                   ║\n");
-                    
-                    size_t len_datos = strlen(datos_copia);
-                    if (len_datos <= 46) {
-                        printf("║ '%s'%-*s║\n", datos_copia, 
-                               (int)(46 - len_datos), "");
-                    } else {
-                        printf("║ '%.43s...'%-*s║\n", datos_copia, 0, "");
-                    }
-                    
-                    printf("╚═════════════════════════════════════════════════╝\n");
-                    printf("\n");
-                    
-                    log_info(logger, "✓ READ completado - Query %u | Worker %d | Tamaño: %u bytes | Datos: '%s'",
-                             query_id_recibido, worker->worker_id, size_datos, datos_copia);
-                    
-                    free(datos_copia);
-                }
-                
-                // Liberar lista de elementos
-                list_destroy_and_destroy_elements(elementos, free);
+            case RESULTADO_READ:
+                procesar_resultado_read(worker);
                 break;
-            }
                 
-            case QUERY_FINALIZADA: {
+            case QUERY_FINALIZADA:
                 procesar_finalizacion_worker(worker);
                 break;
-            }
                 
-            case ERROR_EJECUCION: {
+            case ERROR_EJECUCION:
                 procesar_error_worker(worker);
                 break;
-            }
+
+            case END:
+                procesar_end_worker(worker);
+                break;
                 
             default:
-                log_warning(logger, "Código de operación desconocido del Worker %d: %d", 
+                log_warning(logger, "Código de operación no manejado del Worker %d: %d", 
                            worker->worker_id, cod_op);
                 break;
         }
@@ -1065,42 +1272,59 @@ void eliminar_worker(t_worker* worker) {
 }
 
 void procesar_error_worker(t_worker* worker) {
-    void* buffer = NULL;
-    int cod_op = recibir_paquete_completo(logger, worker->socket_worker, &buffer);
+    log_info(logger, "Procesando error del Worker %d", worker->worker_id);
     
-    if (cod_op <= 0) {
-        log_error(logger, "Error al recibir mensaje de error del Worker %d", worker->worker_id);
+    // Recibir el paquete completo usando la función correcta
+    t_list* elementos = recibir_paquete(logger, worker->socket_worker);
+    
+    if (elementos == NULL || list_size(elementos) == 0) {
+        log_error(logger, "Error al recibir paquete de error del Worker %d", worker->worker_id);
+        if (elementos) list_destroy_and_destroy_elements(elementos, free);
         return;
     }
     
+    // Extraer mensaje de error
     char* mensaje_error = NULL;
-    if (buffer != NULL && ((t_buffer*)buffer)->size > 0) {
-        mensaje_error = strdup(((t_buffer*)buffer)->stream);
+    if (list_size(elementos) > 0) {
+        void* elem = list_get(elementos, 0);
+        mensaje_error = strdup((char*)elem);
     } else {
         mensaje_error = strdup("Error desconocido");
     }
     
+    log_error(logger, "Error del Worker %d: %s", worker->worker_id, mensaje_error);
+    
     pthread_mutex_lock(&mutex_queries);
     t_query* query = buscar_query_por_id(worker->query_actual);
     
-    if (query != NULL && !query->cancelada) {
-        log_error(logger, "Error en ejecución de Query %d: %s", 
-                 query->query_id, mensaje_error);
-        finalizar_query(query, mensaje_error);
+    if (query != NULL) {
+        log_error(logger, "Error en ejecución de Query %d: %s", query->query_id, mensaje_error);
+        
+        // Finalizar la query con estado de error
+        query->estado = QUERY_EXIT;
+        
+        // Enviar notificación al Query Control
+        if (query->socket_query_control != -1) {
+            enviar_finalizacion_a_query_control(query->socket_query_control, mensaje_error);
+        }
+        
+        // Remover de listas activas
+        list_remove_element(lista_queries_ready, query);
+        
+        logging_finalizacion_query(query->query_id, worker->worker_id);
+    } else {
+        log_error(logger, "No se encontró query para error del Worker %d", worker->worker_id);
     }
     
     pthread_mutex_unlock(&mutex_queries);
     
-    if (mensaje_error != NULL) {
-        free(mensaje_error);
-    }
-    
-    if (buffer != NULL) {
-        free(buffer);
-    }
-    
+    // Liberar worker
     worker->ocupado = false;
     worker->query_actual = -1;
+    
+    // Liberar memoria
+    free(mensaje_error);
+    list_destroy_and_destroy_elements(elementos, free);
     
     // Planificar siguiente query
     planificar_siguiente_query();
@@ -1146,34 +1370,43 @@ void recibir_solicitud_query_control(int socket_qc, char** path_query, int* prio
 }
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
-    log_info(logger, "Enviando Query %d al Worker %d", query->query_id, worker->worker_id);
+    log_info(logger, "📤 ENVIANDO QUERY %d AL WORKER %d", query->query_id, worker->worker_id);
 
     // Crear paquete con EJECUTAR_QUERY
     t_paquete* paquete = crear_paquete(EJECUTAR_QUERY, logger);
     
     if (paquete == NULL) {
-        log_error(logger, "Error al crear paquete para enviar query al worker");
+        log_error(logger, "❌ Error al crear paquete para enviar query al worker");
         return;
     }
 
+    log_info(logger, "   - Código OP: EJECUTAR_QUERY (%d)", EJECUTAR_QUERY);
+
     // Agregar query_id
     agregar_a_paquete(paquete, &query->query_id, sizeof(int));
-    log_info(logger, "Query ID agregado: %d", query->query_id);
+    log_info(logger, "   - Query ID agregado: %d", query->query_id);
     
     // Agregar PC
     agregar_a_paquete(paquete, &query->pc, sizeof(int));
-    log_info(logger, "PC agregado: %d", query->pc);
+    log_info(logger, "   - PC agregado: %d", query->pc);
     
     // Agregar path de la query (con tamaño)
     uint32_t tam_path = strlen(query->path_query) + 1; // +1 para el \0
     agregar_a_paquete(paquete, &tam_path, sizeof(uint32_t));
+    log_info(logger, "   - Tamaño path agregado: %u", tam_path);
+    
     agregar_a_paquete(paquete, query->path_query, tam_path);
-    log_info(logger, "Path agregado: %s (tamaño: %u)", query->path_query, tam_path);
+    log_info(logger, "   - Path agregado: '%s'", query->path_query);
+    
+    // Mostrar estructura completa del paquete
+    log_info(logger, "   - Estructura paquete: [query_id=%d, pc=%d, tam_path=%u, path='%s']",
+             query->query_id, query->pc, tam_path, query->path_query);
     
     // Enviar paquete completo
+    log_info(logger, "   - Enviando paquete de %d bytes...", paquete->buffer->size);
     enviar_paquete(paquete, worker->socket_worker);
     
-    log_info(logger, "Query %d enviada exitosamente al Worker %d - Total bytes: %d", 
+    log_info(logger, "✅ Query %d enviada exitosamente al Worker %d - Total bytes: %d", 
              query->query_id, worker->worker_id, paquete->buffer->size);
 
     // Liberar paquete

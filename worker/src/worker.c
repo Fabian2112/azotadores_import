@@ -7,7 +7,7 @@ t_log* logger = NULL;
 t_config* config = NULL;
 int socket_storage = -1;
 int socket_master  = -1;
-uint32_t BLOCK_SIZE_BYTES = 0;
+uint32_t WORKER_BLOCK_SIZE = 0;
 char* WORKER_ID = NULL;
 static bool IS_MOCK = false;
 
@@ -106,7 +106,7 @@ void iniciar_memoria(){
     uint32_t tam_memoria = config_get_int_value(config, "TAM_MEMORIA");
     uint32_t retardo = config_get_int_value(config, "RETARDO_MEMORIA");
     const char* algoritmo = config_get_string_value(config, "ALGORITMO_REEMPLAZO");
-    uint32_t tam_pagina = BLOCK_SIZE_BYTES;
+    uint32_t tam_pagina = WORKER_BLOCK_SIZE;
 
     log_info(logger, "Inicializando memoria interna: %u bytes, página=%u, retardo=%u ms, algoritmo=%s", tam_memoria, tam_pagina, retardo, algoritmo);
 
@@ -139,8 +139,8 @@ int conectar_storage(void) {
 int handshake_storage_pedir_blocksize(void) {
     //codigo para testear worker sin otros modulos
     if (IS_MOCK) {
-        BLOCK_SIZE_BYTES = (uint32_t) config_get_int_value(config, "BLOCK_SIZE_MOCK");
-        log_info(logger, "[MOCK] BLOCK_SIZE=%u", BLOCK_SIZE_BYTES);
+        WORKER_BLOCK_SIZE = (uint32_t) config_get_int_value(config, "BLOCK_SIZE_MOCK");
+        log_info(logger, "[MOCK] BLOCK_SIZE=%u", WORKER_BLOCK_SIZE);
         return 0;
     }
 
@@ -200,8 +200,8 @@ int handshake_storage_pedir_blocksize(void) {
         return -1;
     }
     
-    BLOCK_SIZE_BYTES = ntohl(block_size_network);
-    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", BLOCK_SIZE_BYTES);
+    WORKER_BLOCK_SIZE = ntohl(block_size_network);
+    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", WORKER_BLOCK_SIZE);
 
     return 0;
 }
@@ -458,12 +458,13 @@ void ejecutar_query(t_query* q) {
     char* line = NULL;
     size_t len = 0;
     uint32_t pc = 0;
+    bool query_exitosa = true;
 
     // Notificar inicio de query al Master
     enviar_notificacion_lectura_master(q->id);
 
     while (getline(&line, &len, file) != -1) {
-        line[strcspn(line, "\n")] = '\0'; // limpiar salto de línea
+        line[strcspn(line, "\n")] = '\0';
         
         // Ignorar líneas vacías y comentarios
         if (strlen(line) == 0 || line[0] == '#') continue;
@@ -474,25 +475,30 @@ void ejecutar_query(t_query* q) {
             continue;
         }
 
-        // ===== FETCH - Mostrar instrucción que se va a ejecutar =====
         log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
-        // ===== EXECUTE - Ejecutar instrucción pasándole el PC =====
-        ejecutar_instruccion(q->id, line, pc);
+        // Ejecutar instrucción con control de errores
+        if (!ejecutar_instruccion(q->id, line, pc)) {
+            log_error(logger, "## Query %u: Error en instrucción, abortando ejecución", q->id);
+            query_exitosa = false;
+            break;  // Detener ejecución
+        }
         
-        // ===== LOG post-ejecución =====
         log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
-
-        // Incrementar PC después de ejecutar
         pc++;
     }
 
     free(line);
     fclose(file);
 
-    // Notificar finalización de query al Master
-    log_info(logger, "## Query %u: Finalizada.", q->id);
-    enviar_finalizacion_exitosa_master(q->id);
+    if (query_exitosa) {
+        log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
+        // Enviar END solo si la query fue exitosa
+        ejecutar_END(q->id);
+    } else {
+        log_error(logger, "## Query %u: Finalizada con errores.", q->id);
+        // El error ya fue enviado por ejecutar_instruccion
+    }
 }
 
 // Cleanup
@@ -507,38 +513,29 @@ void finalizar_worker(void) {
     if (WORKER_ID) free(WORKER_ID);    
 }
 
-// Función para recibir respuesta simple del Storage (OK/ERROR)
 bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
     int respuesta_network;
     ssize_t bytes_recv = recv(socket, &respuesta_network, sizeof(int), MSG_WAITALL);
     
     if (bytes_recv <= 0) {
-        log_error(logger, "Error al recibir respuesta del Storage: %zd bytes", bytes_recv);
+        log_error(logger, "Error al recibir respuesta del Storage");
         return false;
     }
 
-    // Asegurar que recibimos exactamente 4 bytes
-    if (bytes_recv != sizeof(int)) {
-        log_error(logger, "Respuesta incompleta: recibidos %zd bytes de %zu", 
-                 bytes_recv, sizeof(int));
-        return false;
-    }
-    
-    // Convertir de network byte order a host byte order
     int respuesta = ntohl(respuesta_network);
     
     log_info(logger, "Respuesta recibida del Storage: código %d (network: %d)", respuesta, respuesta_network);
     
-    // Mostrar qué valor se está recibiendo
-    if (respuesta == OP_OK) {
-        log_info(logger, "Operación exitosa en Storage (OP_OK=%d)", OP_OK);
+    // Aceptar 209 (OP_OK) y 210 (OP_ERROR) según conexion.h
+    if (respuesta == OP_OK || respuesta == 209) {  // 209 es el OP_OK del Storage
+        log_info(logger, "Operación exitosa en Storage (código: %d)", respuesta);
         return true;
-    } else if (respuesta == OP_ERROR) {
-        log_error(logger, "Operación falló en Storage (OP_ERROR=%d)", OP_ERROR);
+    } else if (respuesta == OP_ERROR || respuesta == 210) {
+        log_error(logger, "Operación falló en Storage (código: %d)", respuesta);
         return false;
     } else {
-        log_error(logger, "Código de respuesta desconocido: %d (esperaba %d o %d)", 
-                 respuesta, OP_OK, OP_ERROR);
+        log_error(logger, "Código de respuesta desconocido: %d (esperaba %d, %d, %d o %d)", 
+                 respuesta, 209, OP_OK, 210, OP_ERROR);
         return false;
     }
 }

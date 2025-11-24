@@ -1,35 +1,38 @@
 #include "queryHelper.h"
 #include "memoryHelper.h"
 
-static t_query_instruccion instruccion_from_string(const char* str);
-static const char* instruccion_to_string(t_query_instruccion inst);
-static void ejecutar_CREATE(uint32_t id, char* file_tag);
-static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size);
-static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido);
-static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size);
-static void ejecutar_TAG(uint32_t id, char* origen, char* destino);
-static void ejecutar_COMMIT(uint32_t id, char* file_tag);
-static void ejecutar_FLUSH(uint32_t id, char* file_tag);
-static void ejecutar_DELETE(uint32_t id, char* file_tag);
-static void ejecutar_END(uint32_t id);
-static uint32_t current_pc = 0;
+// CONSTANTES
+#define FILES_DIR "files"
+#define METADATA_FILENAME "metadata.config"
 
+static bool ejecutar_CREATE(uint32_t id, char* file_tag);
+static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size);
+static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido);
+static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size);
+static bool ejecutar_TAG(uint32_t id, char* origen, char* destino);
+static bool ejecutar_COMMIT(uint32_t id, char* file_tag);
+static bool ejecutar_FLUSH(uint32_t id, char* file_tag);
+static bool ejecutar_DELETE(uint32_t id, char* file_tag);
+
+static t_query_instruccion instruccion_from_string(const char* str);
 extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
 extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
+uint32_t current_pc = 0;
 
 // FUNCIONES AUXILIARES
 
-// Función auxiliar para enviar PC al Storage
-static void enviar_pc_a_storage(uint32_t pc, int socket) {
-    // Enviar código especial para PC primero
-    int cod_op_pc = htonl(OP_PROGRAM_COUNTER); // Definir OP_PROGRAM_COUNTER = 300 o similar
-    send(socket, &cod_op_pc, sizeof(int), MSG_NOSIGNAL);
-    
-    // Luego enviar el valor del PC
-    uint32_t pc_network = htonl(pc);
-    send(socket, &pc_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    log_debug(logger, "PC enviado al Storage: %u", pc);
+static t_query_instruccion instruccion_from_string(const char* str) {
+    if (strcmp(str, "CREATE") == 0) return QUERY_INST_CREATE;
+    if (strcmp(str, "TRUNCATE") == 0) return QUERY_INST_TRUNCATE;
+    if (strcmp(str, "WRITE") == 0) return QUERY_INST_WRITE;
+    if (strcmp(str, "READ") == 0) return QUERY_INST_READ;
+    if (strcmp(str, "TAG") == 0) return QUERY_INST_TAG;
+    if (strcmp(str, "COMMIT") == 0) return QUERY_INST_COMMIT;
+    if (strcmp(str, "FLUSH") == 0) return QUERY_INST_FLUSH;
+    if (strcmp(str, "DELETE") == 0) return QUERY_INST_DELETE;
+    if (strcmp(str, "END") == 0) return QUERY_INST_END;
+    return QUERY_INST_INVALID;
 }
 
 // Función auxiliar para parsear file:tag y separar en filename y tag
@@ -71,6 +74,130 @@ static void enviar_string_storage(const char* str, int socket) {
     send(socket, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
     send(socket, str, strlen(str) + 1, MSG_NOSIGNAL);
 }
+
+// Función auxiliar para enviar PC al Storage
+static void enviar_pc_a_storage(uint32_t pc, int socket) {
+    // Enviar código especial para PC primero
+    int cod_op_pc = htonl(OP_PROGRAM_COUNTER); // Definir OP_PROGRAM_COUNTER = 300 o similar
+    send(socket, &cod_op_pc, sizeof(int), MSG_NOSIGNAL);
+    
+    // Luego enviar el valor del PC
+    uint32_t pc_network = htonl(pc);
+    send(socket, &pc_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    log_debug(logger, "PC enviado al Storage: %u", pc);
+}
+
+
+// FUNCIONES DE EJECUCION
+bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
+    log_info(logger, "## Query %u: Ejecutando instrucción: %s", id, line);
+    
+    if (!line || strlen(line) == 0) return true;
+
+    char* copia = strdup(line);
+    char* token = strtok(copia, " ");
+    if (!token) {
+        free(copia);
+        return true;
+    }
+
+    t_query_instruccion inst = instruccion_from_string(token);
+    
+    char* arg1 = strtok(NULL, " ");
+    char* arg2 = strtok(NULL, " ");
+    char* arg3 = strtok(NULL, " ");
+    
+    bool resultado = true;
+    
+    switch (inst) {
+        case QUERY_INST_CREATE:
+            if (arg1) {
+                resultado = ejecutar_CREATE(id, arg1);
+            } else {
+                log_error(logger, "## Query %u: CREATE requiere parámetro file:tag", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_TRUNCATE:
+            if (arg1 && arg2) {
+                resultado = ejecutar_TRUNCATE(id, arg1, arg2);
+            } else {
+                log_error(logger, "## Query %u: TRUNCATE requiere parámetros file:tag y size", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_WRITE:
+            if (arg1 && arg2 && arg3) {
+                resultado = ejecutar_WRITE(id, arg1, arg2, arg3);
+            } else {
+                log_error(logger, "## Query %u: WRITE requiere parámetros file:tag, dirección y contenido", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_READ:
+            if (arg1 && arg2 && arg3) {
+                resultado = ejecutar_READ(id, arg1, arg2, arg3);
+            } else {
+                log_error(logger, "## Query %u: READ requiere parámetros file:tag, dirección y size", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_TAG:
+            if (arg1 && arg2) {
+                resultado = ejecutar_TAG(id, arg1, arg2);
+            } else {
+                log_error(logger, "## Query %u: TAG requiere parámetros origen y destino", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_COMMIT:
+            if (arg1) {
+                resultado = ejecutar_COMMIT(id, arg1);
+            } else {
+                log_error(logger, "## Query %u: COMMIT requiere parámetro file:tag", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_FLUSH:
+            if (arg1) {
+                resultado = ejecutar_FLUSH(id, arg1);
+            } else {
+                log_error(logger, "## Query %u: FLUSH requiere parámetro file:tag", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_DELETE:
+            if (arg1) {
+                resultado = ejecutar_DELETE(id, arg1);
+            } else {
+                log_error(logger, "## Query %u: DELETE requiere parámetro file:tag", id);
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_END:
+            ejecutar_END(id);
+            // END siempre es exitoso, no afecta el resultado de la query
+            resultado = true;
+            break;
+            
+        default:
+            log_error(logger, "## Query %u: Instrucción desconocida: %s", id, line);
+            resultado = false;
+            break;
+    }
+
+    free(copia);
+    return resultado;
+}
+
 
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
     t_paquete* paquete = crear_paquete(codigo, logger);
@@ -129,98 +256,10 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* datos, uint32
 }
 
 
-// FUNCIONES DE EJECUCION
-
-void ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
-    log_info(logger, "## Query %u: Ejecutando instrucción: %s", id, line);
-    
-    // Guardar PC actual en variable global
-    current_pc = pc;
-
-    if (!line || strlen(line) == 0) return;
-
-    char* copia = strdup(line);
-    char* token = strtok(copia, " ");
-    if (!token) {
-        free(copia);
-        return;
-    }
-
-    t_query_instruccion inst = instruccion_from_string(token);
-    log_debug(logger, "Ejecutando instrucción tipo: %s", instruccion_to_string(inst));
-
-    char* arg1 = strtok(NULL, " ");
-    char* arg2 = strtok(NULL, " ");
-    char* arg3 = strtok(NULL, " ");
-    
-    switch (inst) {
-        case QUERY_INST_CREATE:
-            if (arg1) ejecutar_CREATE(id, arg1);
-            break;
-        case QUERY_INST_TRUNCATE:
-            if (arg1 && arg2) ejecutar_TRUNCATE(id, arg1, arg2);
-            break;
-        case QUERY_INST_WRITE:
-            if (arg1 && arg2 && arg3) ejecutar_WRITE(id, arg1, arg2, arg3);
-            break;
-        case QUERY_INST_READ:
-            if (arg1 && arg2 && arg3) ejecutar_READ(id, arg1, arg2, arg3);
-            break;
-        case QUERY_INST_TAG:
-            if (arg1 && arg2) ejecutar_TAG(id, arg1, arg2);
-            break;
-        case QUERY_INST_COMMIT:
-            if (arg1) ejecutar_COMMIT(id, arg1);
-            break;
-        case QUERY_INST_FLUSH:
-            if (arg1) ejecutar_FLUSH(id, arg1);
-            break;
-        case QUERY_INST_DELETE:
-            if (arg1) ejecutar_DELETE(id, arg1);
-            break;
-        case QUERY_INST_END:
-            ejecutar_END(id);
-            break;
-        default:
-            log_info(logger, "## Query %u: Instrucción desconocida: %s", id, line);
-            break;
-    }
-
-    free(copia);
-}
-
-static t_query_instruccion instruccion_from_string(const char* str) {
-    if (strcmp(str, "CREATE") == 0) return QUERY_INST_CREATE;
-    if (strcmp(str, "TRUNCATE") == 0) return QUERY_INST_TRUNCATE;
-    if (strcmp(str, "WRITE") == 0) return QUERY_INST_WRITE;
-    if (strcmp(str, "READ") == 0) return QUERY_INST_READ;
-    if (strcmp(str, "TAG") == 0) return QUERY_INST_TAG;
-    if (strcmp(str, "COMMIT") == 0) return QUERY_INST_COMMIT;
-    if (strcmp(str, "FLUSH") == 0) return QUERY_INST_FLUSH;
-    if (strcmp(str, "DELETE") == 0) return QUERY_INST_DELETE;
-    if (strcmp(str, "END") == 0) return QUERY_INST_END;
-    return QUERY_INST_INVALID;
-}
-
-static const char* instruccion_to_string(t_query_instruccion inst) {
-    switch (inst) {
-        case QUERY_INST_CREATE: return "CREATE";
-        case QUERY_INST_TRUNCATE: return "TRUNCATE";
-        case QUERY_INST_WRITE: return "WRITE";
-        case QUERY_INST_READ: return "READ";
-        case QUERY_INST_TAG: return "TAG";
-        case QUERY_INST_COMMIT: return "COMMIT";
-        case QUERY_INST_FLUSH: return "FLUSH";
-        case QUERY_INST_DELETE: return "DELETE";
-        case QUERY_INST_END: return "END";
-        default: return "INVALID";
-    }
-}
-
 
 // IMPLEMENTACION DE OPERACIONES
 
-static void ejecutar_CREATE(uint32_t id, char* file_tag) {
+static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
@@ -261,52 +300,43 @@ static void ejecutar_CREATE(uint32_t id, char* file_tag) {
     
     free(filename);
     free(tag);
+    return resultado;
 }
 
-static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
+
+static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
 
-    // Parsear file_tag en filename y tag
     char* filename;
     char* tag;
     parse_file_tag(file_tag, &filename, &tag);
     
     log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
 
-    // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
 
-    // VERIFICAR que el socket esté listo
     if (socket_storage < 0) {
         log_error(logger, "Socket de storage inválido");
         free(filename);
         free(tag);
-        return;
+        return false;  // CORREGIDO: retornar false en lugar de return sin valor
     }
 
-    log_info(logger, "DEBUG: OP_TRUNCATE tiene valor: %d", OP_TRUNCATE);
-
-    // Enviar código de operación
     int cod_op = htonl(OP_TRUNCATE);
-     log_info(logger, "DEBUG: Enviando código: %d (network: %d)", OP_TRUNCATE, cod_op);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
 
     log_info(logger, "Enviando TRUNCATE para %s:%s al Storage", filename, tag);
     
-    // Enviar filename
     enviar_string_storage(filename, socket_storage);
-    
-    // Enviar tag
     enviar_string_storage(tag, socket_storage);
     
-    // Enviar nuevo tamaño
     uint32_t size_network = htonl(size);
     if (send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t)) {
         log_error(logger, "Error enviando tamaño en TRUNCATE");
         free(filename);
         free(tag);
-        return;
+        return false;  // CORREGIDO: retornar false en lugar de return sin valor
     }
     
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
@@ -315,92 +345,43 @@ static void ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
         log_info(logger, "TRUNCATE %s:%s exitoso", filename, tag);
     } else {
         log_error(logger, "Fallo TRUNCATE %s:%s", filename, tag);
+        enviar_error_a_master(id, "TRUNCATE falló");
     }
     
     free(filename);
     free(tag);
-
-    //Pequeña pausa para asegurar procesamiento completo
-    usleep(50000); // 50ms adicionales
+    usleep(50000);
+    return resultado;
 }
 
-static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
+static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
     uint32_t direccion = (uint32_t)atoi(direccion_str);
-    uint32_t nro_pagina = direccion / BLOCK_SIZE_BYTES;
-    uint32_t offset = direccion % BLOCK_SIZE_BYTES;
+    uint32_t nro_pagina = direccion / WORKER_BLOCK_SIZE;
+    uint32_t offset = direccion % WORKER_BLOCK_SIZE;
 
-    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u (pag=%u, offset=%u) contenido='%s'", id, file_tag, direccion, nro_pagina, offset, contenido);
+    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u (pag=%u, offset=%u) contenido='%s'", 
+             id, file_tag, direccion, nro_pagina, offset, contenido);
 
-    // Primero escribir en memoria interna
-    t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
-    if (!pagina || !pagina->presente) {
-        log_info(logger, "PAGE FAULT en WRITE (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
-
-        // Enviar código de operación READ
-        int cod_op = htonl(OP_READ);
-        send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
-        
-        // Enviar file_tag como string
-        uint32_t tam_str = htonl((uint32_t)(strlen(file_tag) + 1));
-        send(socket_storage, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
-        send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
-        
-        // Enviar número de página
-        uint32_t pagina_network = htonl(nro_pagina);
-        send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
-
-        //función para recibir página
-        t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
-        if (!resp_buffer) {
-            log_error(logger, "No se pudo recibir página del Storage para %s (pag=%u)", file_tag, nro_pagina);
-            return;
-        }
-
-        log_info(logger, "Página %u de %s cargada desde Storage", nro_pagina, file_tag);
-
-        // Cargar página en memoria
-        memory_cargar_pagina(file_tag, nro_pagina, resp_buffer);
-        
-        // Liberar el buffer
-        if (resp_buffer->stream) free(resp_buffer->stream);
-        free(resp_buffer);
-        
-        // Actualizar puntero de página
-        pagina = memory_buscar_pagina(file_tag, nro_pagina);
-    }
-
-    // Ahora realizar el WRITE en la página cargada
-    size_t len = strlen(contenido);
-    if (offset + len > BLOCK_SIZE_BYTES) {
-        log_info(logger, "WRITE supera el limite de pagina: file=%s pag=%u offset=%u len=%zu -> ajustado a %u", file_tag, nro_pagina, offset, len, BLOCK_SIZE_BYTES - offset);
-        len = BLOCK_SIZE_BYTES - offset;
-    }
-
-    void* ptr_marco = memory_get_marco_ptr(pagina->marco);
-    memcpy(ptr_marco + offset, contenido, len);
-
-    pagina->modificada = true;
-    pagina->usada = true;
-    pagina->last_used = memory_timestamp();
-
-    log_info(logger, "WRITE %s completado en memoria interna (pag=%u, offset=%u)", file_tag, nro_pagina, offset);
-
-    // Escribir también en el Storage usando el nuevo formato
-    log_info(logger, "Enviando WRITE al Storage para persistencia...");
-
-    // Parsear file_tag en filename y tag (nuevo formato)
+    // Parsear file_tag en filename y tag
     char* filename;
     char* tag;
     parse_file_tag(file_tag, &filename, &tag);
     
     log_info(logger, "WRITE Storage parseado: filename='%s', tag='%s', pagina=%u", filename, tag, nro_pagina);
 
+    log_info(logger, "Enviando WRITE para %s:%s al Storage - página %u", filename, tag, nro_pagina);
+
     // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
 
     // Enviar código de operación WRITE al Storage
     int cod_op_write = htonl(OP_WRITE);
-    send(socket_storage, &cod_op_write, sizeof(int), MSG_NOSIGNAL);
+    if (send(socket_storage, &cod_op_write, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error al enviar OP_WRITE al Storage");
+        free(filename);
+        free(tag);
+        return false;
+    }
 
     log_info(logger, "Enviando WRITE para %s:%s al Storage", filename, tag);
     
@@ -412,30 +393,48 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     
     // Enviar número de página
     uint32_t pagina_network = htonl(nro_pagina);
-    send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error al enviar número de página");
+        free(filename);
+        free(tag);
+        return false;
+    }
     
-    // Enviar datos completos de la página (no solo el contenido modificado)
+    // Enviar datos
     size_t block_size = BLOCK_SIZE_BYTES;
     void* data = malloc(block_size);
     if (!data) {
         log_error(logger, "Error al allocar datos para WRITE Storage");
         free(filename);
         free(tag);
-        return;
+        return false;
     }
     
-    // Copiar todo el contenido de la página (marco completo)
-    memcpy(data, ptr_marco, block_size);
+    // Simular datos
+    memset(data, 0, block_size);
+    if (contenido) {
+        size_t len = strlen(contenido);
+        if (len > block_size) len = block_size;
+        memcpy(data, contenido, len);
+    }
 
     // Enviar tamaño de datos
     uint32_t data_size_network = htonl((uint32_t)block_size);
-    send(socket_storage, &data_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (send(socket_storage, &data_size_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando tamaño de datos");
+        free(data);
+        free(filename);
+        free(tag);
+        return false;
+    }
     
     // Enviar datos
     if (send(socket_storage, data, block_size, MSG_NOSIGNAL) != (ssize_t)block_size) {
         log_error(logger, "Error enviando datos en WRITE Storage");
-    } else {
-        log_info(logger, "Datos enviados al Storage: %zu bytes", block_size);
+        free(data);
+        free(filename);
+        free(tag);
+        return false;
     }
     
     free(data);
@@ -447,13 +446,15 @@ static void ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
         log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
     } else {
         log_error(logger, "Fallo WRITE Storage %s:%s", filename, tag);
+        enviar_error_a_master(id, "WRITE falló");
     }
     
     free(filename);
     free(tag);
+    return resultado;
 }
 
-static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
+static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
@@ -491,9 +492,10 @@ static void ejecutar_FLUSH(uint32_t id, char* file_tag) {
     
     free(filename);
     free(tag);
+    return resultado;
 }
 
-static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
+static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
@@ -531,137 +533,96 @@ static void ejecutar_COMMIT(uint32_t id, char* file_tag) {
     
     free(filename);
     free(tag);
+    return resultado;
 }
 
-static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
+static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
     uint32_t direccion = (uint32_t)atoi(direccion_str);
     uint32_t size = (uint32_t)atoi(size_str);
-    uint32_t nro_pagina = direccion / BLOCK_SIZE_BYTES;
-    uint32_t offset = direccion % BLOCK_SIZE_BYTES;
+    uint32_t nro_pagina = direccion / WORKER_BLOCK_SIZE;
+    uint32_t offset = direccion % WORKER_BLOCK_SIZE;
 
     log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (pag=%u, offset=%u)", 
              id, file_tag, direccion, size, nro_pagina, offset);
 
-    // 1. INTENTAR LEER DE MEMORIA LOCAL PRIMERO (caché)
-    void* contenido = memory_leer(file_tag, nro_pagina);
+    // ENVIAR PC
+    enviar_pc_a_storage(current_pc, socket_storage);
+
+    // Enviar código de operación READ al Storage
+    int cod_op = OP_READ;
+    int cod_op_network = htonl(cod_op);
+    ssize_t bytes_sent = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
     
-    if (!contenido) {
-        log_info(logger, "PAGE FAULT en READ (%s, pag=%u) -> cargando desde Storage", file_tag, nro_pagina);
-
-        // ===== COMUNICACIÓN CON STORAGE =====
-
-        // IMPORTANTE: Storage espera file_tag completo (MATERIAS:BASE), NO separado
-        log_info(logger, "Enviando READ al Storage para %s página %u", file_tag, nro_pagina);
-
-        // ENVIAR PC
-        enviar_pc_a_storage(current_pc, socket_storage);
-
-        // 1. Enviar código de operación READ
-        int cod_op = OP_READ;
-        int cod_op_network = htonl(cod_op);
-        ssize_t bytes_sent = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
-        
-        if (bytes_sent <= 0) {
-            log_error(logger, "Error al enviar OP_READ al Storage: %s", strerror(errno));
-            return;
-        }
-        
-        log_info(logger, "OP_READ enviado al Storage (código: %d)", cod_op);
-        
-        // 2. Enviar file_tag COMPLETO (filename:tag) en UN SOLO STRING
-        // Storage lo parsea internamente
-        uint32_t tam_file_tag = strlen(file_tag);
-        uint32_t tam_file_tag_network = htonl(tam_file_tag);
-        
-        bytes_sent = send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL);
-        if (bytes_sent <= 0) {
-            log_error(logger, "Error al enviar tamaño de file_tag: %s", strerror(errno));
-            return;
-        }
-        
-        bytes_sent = send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL);
-        if (bytes_sent <= 0) {
-            log_error(logger, "Error al enviar file_tag: %s", strerror(errno));
-            return;
-        }
-        
-        log_info(logger, "file_tag enviado al Storage: '%s' (%u bytes)", file_tag, tam_file_tag);
-        
-        // 3. Enviar número de página
-        uint32_t pagina_network = htonl(nro_pagina);
-        bytes_sent = send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
-        
-        if (bytes_sent <= 0) {
-            log_error(logger, "Error al enviar página: %s", strerror(errno));
-            return;
-        }
-        
-        log_info(logger, "Página enviada al Storage: %u", nro_pagina);
-
-        // ===== ESPERAR RESPUESTA DEL STORAGE =====
-        
-        log_info(logger, "Esperando respuesta del Storage...");
-
-        // Esperar respuesta usando la función existente
-        t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar OP_READ al Storage: %s", strerror(errno));
+        enviar_error_a_master(id, "Error de comunicación con Storage");
+        return false;
+    }
     
-        if (!resp_buffer) {
-            log_error(logger, "ERROR: NO SE RECIBIÓ RESPUESTA STORAGE");
-            enviar_error_a_master(id, "Error al leer del Storage");
-            return;
-        }
+    log_info(logger, "OP_READ enviado al Storage (código: %d)", cod_op);
+    
+    // Enviar file_tag COMPLETO
+    uint32_t tam_file_tag = strlen(file_tag);
+    uint32_t tam_file_tag_network = htonl(tam_file_tag);
+    
+    bytes_sent = send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar tamaño de file_tag: %s", strerror(errno));
+        enviar_error_a_master(id, "Error de comunicación con Storage");
+        return false;
+    }
+    
+    bytes_sent = send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar file_tag: %s", strerror(errno));
+        enviar_error_a_master(id, "Error de comunicación con Storage");
+        return false;
+    }
+    
+    log_info(logger, "file_tag enviado al Storage: '%s' (%u bytes)", file_tag, tam_file_tag);
+    
+    // Enviar número de página
+    uint32_t pagina_network = htonl(nro_pagina);
+    bytes_sent = send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar página: %s", strerror(errno));
+        enviar_error_a_master(id, "Error de comunicación con Storage");
+        return false;
+    }
+    
+    log_info(logger, "Página enviada al Storage: %u", nro_pagina);
 
-        log_info(logger, "Página %u de %s recibida desde Storage (%u bytes)", 
-                 nro_pagina, file_tag, resp_buffer->size);
+    // ESPERAR RESPUESTA DEL STORAGE
+    log_info(logger, "Esperando respuesta del Storage...");
 
-        // Cargar página en memoria interna
-        memory_cargar_pagina(file_tag, nro_pagina, resp_buffer);
-        
-        log_info(logger, "Página %u de %s cargada en memoria local", nro_pagina, file_tag);
-        
-        // Liberar el buffer
-        if (resp_buffer->stream) free(resp_buffer->stream);
-        free(resp_buffer);
-        
-        // Volver a leer de memoria ahora que está cargada
-        contenido = memory_leer(file_tag, nro_pagina);
-        
-        if (!contenido) {
-            log_error(logger, "Error: Página cargada pero no se pudo leer de memoria");
-            return;
-        }
-    } else {
-        log_info(logger, "READ %s página %u encontrada en MEMORIA (cache hit)", 
-                 file_tag, nro_pagina);
+    t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
+    
+    if (!resp_buffer) {
+        log_error(logger, "ERROR: NO SE RECIBIÓ RESPUESTA STORAGE");
+        enviar_error_a_master(id, "Error al leer del Storage");
+        return false;
     }
 
-    // Verificar que el READ no supere el límite de la página
+    log_info(logger, "Página %u de %s recibida desde Storage (%u bytes)", 
+             nro_pagina, file_tag, resp_buffer->size);
+
+    // Extraer datos solicitados
     if (offset + size > BLOCK_SIZE_BYTES) {
         log_warning(logger, "READ supera límite de página: file=%s pag=%u offset=%u size=%u -> ajustado a %u", 
                     file_tag, nro_pagina, offset, size, BLOCK_SIZE_BYTES - offset);
         size = BLOCK_SIZE_BYTES - offset;
     }
 
-    // Obtener puntero al marco de memoria
-    t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
-    if (!pagina) {
-        log_error(logger, "Error: No se encontró página en memoria");
-        enviar_error_a_master(id, "Página no encontrada en memoria");
-        return;
-    }
-
-    char* ptr_marco = memory_get_marco_ptr(pagina->marco);
-
-    if (!ptr_marco) {
-        log_error(logger, "Error: No se pudo obtener puntero al marco de memoria");
-        enviar_error_a_master(id, "Error de acceso a memoria");
-        return;
-    }
-
-
-    // Extraer datos solicitados
     char* buffer = malloc(size + 1);
-    memcpy(buffer, ptr_marco + offset, size);
+    if (!buffer) {
+        log_error(logger, "Error al allocar buffer para datos READ");
+        if (resp_buffer->stream) free(resp_buffer->stream);
+        free(resp_buffer);
+        return false;
+    }
+
+    memcpy(buffer, (char*)resp_buffer->stream + offset, size);
     buffer[size] = '\0';
 
     log_info(logger, "READ %s -> '%s' (pag=%u, offset=%u, size=%u)", 
@@ -671,117 +632,185 @@ static void ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     enviar_resultado_read_a_master(id, buffer, size);
 
     free(buffer);
+    
+    // Liberar el buffer de respuesta
+    if (resp_buffer->stream) free(resp_buffer->stream);
+    free(resp_buffer);
+    
+    return true;
 }
 
-static void ejecutar_TAG(uint32_t id, char* origen, char* destino) {
+static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
 
-    // VERIFICAR FORMATO ANTES DE ENVIAR
-    if (!origen || !destino || strlen(origen) == 0 || strlen(destino) == 0) {
-        log_error(logger, "TAG: Parámetros inválidos origen='%s' destino='%s'", origen, destino);
-        return;
-    }
+    // DECLARAR VARIABLES AL INICIO
+    char* filename_origen = NULL;
+    char* source_tag = NULL;
+    char* filename_destino = NULL;
+    char* dest_tag = NULL;
+    char* origen_completo = NULL;
+    char* destino_completo = NULL;
+    bool resultado = false;
 
-    // ENVIAR PC
+    // Parsear origen
+    char* separador = strchr(origen, ':');
+    if (separador) {
+        *separador = '\0';
+        filename_origen = strdup(origen);
+        source_tag = strdup(separador + 1);
+        *separador = ':'; // Restaurar para construir origen_completo
+    } else {
+        filename_origen = strdup(origen);
+        source_tag = strdup("BASE");
+    }
+    
+    // Parsear destino
+    separador = strchr(destino, ':');
+    if (separador) {
+        *separador = '\0';
+        filename_destino = strdup(destino);
+        dest_tag = strdup(separador + 1);
+        *separador = ':'; // Restaurar para construir destino_completo
+    } else {
+        filename_destino = strdup(filename_origen);
+        dest_tag = strdup(destino);
+    }
+    
+    // Verificar que coincidan los filenames
+    if (strcmp(filename_origen, filename_destino) != 0) {
+        log_error(logger, "TAG: No se permite copia entre archivos diferentes");
+        goto cleanup;
+    }
+    
+    // Construir strings completos formato filename:tag para enviar al Storage
+    origen_completo = malloc(strlen(filename_origen) + strlen(source_tag) + 2);
+    sprintf(origen_completo, "%s:%s", filename_origen, source_tag);
+    
+    destino_completo = malloc(strlen(filename_destino) + strlen(dest_tag) + 2);
+    sprintf(destino_completo, "%s:%s", filename_destino, dest_tag);
+    
+    log_info(logger, "TAG parseado: %s -> %s", origen_completo, destino_completo);
+
     enviar_pc_a_storage(current_pc, socket_storage);
 
-    // Enviar código de operación
     int cod_op = htonl(OP_TAG);
     if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
         log_error(logger, "TAG: Error al enviar código de operación");
-        return;
+        goto cleanup;
     }
     
-
-// ENVIAR ORIGEN CON VERIFICACIÓN
-    log_info(logger, "TAG: Enviando origen: '%s'", origen);
-    uint32_t tam_origen = strlen(origen);
+    // Enviar origen completo (filename:tag)
+    uint32_t tam_origen = strlen(origen_completo) + 1;
     uint32_t tam_origen_network = htonl(tam_origen);
-    
-    if (send(socket_storage, &tam_origen_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "TAG: Error al enviar tamaño de origen");
-        return;
+    if (send(socket_storage, &tam_origen_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, origen_completo, tam_origen, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "TAG: Error al enviar origen");
+        goto cleanup;
     }
     
-    if (send(socket_storage, origen, tam_origen, MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "TAG: Error al enviar contenido de origen");
-        return;
-    }
-    
-    // ENVIAR DESTINO CON VERIFICACIÓN
-    log_info(logger, "TAG: Enviando destino: '%s'", destino);
-    uint32_t tam_destino = strlen(destino);
+    // Enviar destino completo (filename:tag)
+    uint32_t tam_destino = strlen(destino_completo) + 1;
     uint32_t tam_destino_network = htonl(tam_destino);
-    
-    if (send(socket_storage, &tam_destino_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "TAG: Error al enviar tamaño de destino");
-        return;
-    }
-    
-    if (send(socket_storage, destino, tam_destino, MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "TAG: Error al enviar contenido de destino");
-        return;
+    if (send(socket_storage, &tam_destino_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, destino_completo, tam_destino, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "TAG: Error al enviar destino");
+        goto cleanup;
     }
 
-    // Esperar respuesta del Storage
-    log_info(logger, "TAG: Esperando respuesta del Storage...");
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    resultado = recibir_respuesta_storage_simple(logger, socket_storage);
     
     if (resultado) {
-        log_info(logger, "TAG %s -> %s exitoso", origen, destino);
+        log_info(logger, "TAG %s -> %s exitoso", origen_completo, destino_completo);
     } else {
-        log_error(logger, "Fallo TAG %s -> %s", origen, destino);
+        log_error(logger, "Fallo TAG %s -> %s", origen_completo, destino_completo);
+        enviar_error_a_master(id, "TAG falló");
     }
+
+cleanup:
+    // Limpieza segura
+    if (filename_origen) free(filename_origen);
+    if (source_tag) free(source_tag);
+    if (filename_destino) free(filename_destino);
+    if (dest_tag) free(dest_tag);
+    if (origen_completo) free(origen_completo);
+    if (destino_completo) free(destino_completo);
+    
+    return resultado;
 }
 
-static void ejecutar_DELETE(uint32_t id, char* file_tag) {
+static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
 
-    // ENVIAR PC
+    // DECLARAR VARIABLES
+    char* filename = NULL;
+    char* tag = NULL;
+    bool resultado = false;
+
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "DELETE parseado: filename='%s', tag='%s'", filename, tag);
+
     enviar_pc_a_storage(current_pc, socket_storage);
 
-    // Enviar OP_DELETE
     int cod_op = htonl(OP_DELETE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
 
-    // ENVIAR EL file_tag COMPLETO (filename:tag) como UN SOLO STRING
-    // El Storage lo parseará internamente
-    log_info(logger, "DELETE: Enviando file_tag completo: '%s'", file_tag);
+    log_info(logger, "Enviando DELETE para %s:%s al Storage", filename, tag);
+    
     enviar_string_storage(file_tag, socket_storage);
 
-    // Esperar respuesta
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    resultado = recibir_respuesta_storage_simple(logger, socket_storage);
     
     if (resultado) {
-        log_info(logger, "DELETE %s exitoso", file_tag);
+        log_info(logger, "DELETE %s:%s exitoso", filename, tag);
+        memory_liberar_archivo(file_tag);
     } else {
-        log_error(logger, "Fallo DELETE %s", file_tag);
+        log_error(logger, "Fallo DELETE %s:%s", filename, tag);
+        enviar_error_a_master(id, "DELETE falló");
     }
+    
+    // Limpieza
+    free(filename);
+    free(tag);
+    
+    return resultado;
 }
 
-static void ejecutar_END(uint32_t id) {
+bool ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
 
-    // Enviar finalización al Master
-    op_code cod_op = QUERY_FINALIZADA;
-    send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
-
-    // Esperar confirmación del Master
-    int respuesta_network;
-    ssize_t bytes_recv = recv(socket_master, &respuesta_network, sizeof(int), MSG_WAITALL);
+    // 1. Enviar END al Master (201)
+    op_code cod_op = END;
+    ssize_t bytes_sent = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
     
-    if (bytes_recv > 0) {
-        int respuesta = ntohl(respuesta_network);
-        if (respuesta == OP_OK) {
-            log_info(logger, "END exitoso - fin de query %u", id);
-        } else {
-            log_error(logger, "Master respondió con error al END de query %u", id);
-        }
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar END al Master para query %u", id);
+        return false;
     } else {
-        log_error(logger, "No se recibió confirmación del Master para END de query %u", id);
+        log_info(logger, "END (201) enviado al Master para query %u", id);
     }
 
-    // Informar al Storage también
-    int cod_op_storage = htonl(OP_END);
-    send(socket_storage, &cod_op_storage, sizeof(int), MSG_NOSIGNAL);
+    // 2. Informar al Storage con OP_END (209) si está conectado
+    if (socket_storage != -1) {
+        int cod_op_storage = htonl(OP_END);
+        bytes_sent = send(socket_storage, &cod_op_storage, sizeof(int), MSG_NOSIGNAL);
+        
+        if (bytes_sent <= 0) {
+            log_warning(logger, "Error al enviar OP_END al Storage");
+        } else {
+            // Enviar ID del worker al Storage
+            uint32_t tam_id = strlen(WORKER_ID) + 1;
+            uint32_t tam_id_network = htonl(tam_id);
+            send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
+            send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
+            
+            log_info(logger, "OP_END (209) enviado al Storage para worker %s", WORKER_ID);
+        }
+    }
+
+    // 3. Limpiar memoria específica de la query si es necesario
+    // memory_limpiar_query(id); // Si tienes esta función
+    
+    log_info(logger, "Query %u finalizada correctamente con END", id);
+    return true;
 }

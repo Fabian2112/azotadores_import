@@ -461,6 +461,29 @@ void* atender_worker_storage(void* args) {
                 break;
             }
 
+            case OP_END: {
+            log_info(logger, "Worker %d solicitó OP_END", worker->worker_id);
+            
+            // Recibir ID del worker
+            uint32_t tam_id_network;
+            ssize_t bytes_recv = recv(worker->socket_worker, &tam_id_network, sizeof(uint32_t), MSG_WAITALL);
+            
+            if (bytes_recv > 0) {
+                uint32_t tam_id = ntohl(tam_id_network);
+                char* worker_id = malloc(tam_id);
+                if (worker_id) {
+                    recv(worker->socket_worker, worker_id, tam_id, MSG_WAITALL);
+                    log_info(logger, "Worker %s ha finalizado su query", worker_id);
+                    free(worker_id);
+                }
+            }
+            
+            // Enviar confirmación
+            enviar_ok(worker->socket_worker);
+            log_info(logger, "Confirmación OP_END enviada al Worker %d", worker->worker_id);
+            break;
+        }
+
             default:
                 log_warning(logger, "Código de operación desconocido del Worker %d: %d", 
                            worker->worker_id, cod_op);
@@ -2839,7 +2862,7 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
     if (access(metadata_path, F_OK) != 0) {
         log_error(logger, "DELETE_TAG: Archivo %s:%s no existe", filename, tag);
         pthread_mutex_unlock(&storage->mutex);
-        return -1;
+        return -1;  // ← RETURN AGREGADO AQUÍ
     }
     
     // 2. No permitir eliminar initial_file/BASE (protección del sistema)

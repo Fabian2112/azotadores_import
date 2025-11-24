@@ -749,17 +749,28 @@ void* handle_client(void* arg) {
 
 // Función auxiliar para enviar respuesta OK
 void enviar_ok(int socket_cliente) {
-    // Asegurar que OP_OK está definido correctamente
-    #ifndef OP_OK
-    #define OP_OK 209
-    #endif
+    // Usar OP_OK (210) en lugar de 209 para consistencia
+    int codigo = htonl(OP_OK);  // 210 según conexion.h
+    send(socket_cliente, &codigo, sizeof(int), MSG_NOSIGNAL);
+    log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zu)", OP_OK, sizeof(int));
+}
+
+// Función para enviar error
+void enviar_error(int socket_cliente) {
+    int codigo = htonl(OP_ERROR);  // 211 según conexion.h
+    send(socket_cliente, &codigo, sizeof(int), MSG_NOSIGNAL);
+    log_info(logger, "OP_ERROR enviado exitosamente (valor: %d)", OP_ERROR);
+}
+
+char* recibir_mensaje_error(int socket) {
+    t_list* elementos = recibir_paquete(logger, socket);
     
-    int respuesta = htonl(OP_OK);
-    ssize_t bytes_sent = send(socket_cliente, &respuesta, sizeof(int), MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar OP_OK: %s", strerror(errno));
-    } else {
-        log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zd)", OP_OK, bytes_sent);
+    if (elementos == NULL || list_size(elementos) == 0) {
+        return strdup("Error desconocido");
     }
+    
+    char* mensaje = strdup((char*)list_get(elementos, 0));
+    list_destroy_and_destroy_elements(elementos, free);
+    
+    return mensaje;
 }

@@ -5,13 +5,6 @@
 #include <conexion.h>
 #include "bitmap.h"
 
-#define BLOCK_FILENAME_FORMAT "block%04d.dat"
-#define METADATA_FILENAME "metadata.config"
-#define LOGICAL_BLOCKS_DIR "logical_blocks"
-#define PHYSICAL_BLOCKS_DIR "physical_blocks"
-#define FILES_DIR "files"
-#define BLOCK_SIZE_BYTES 4096
-
 typedef enum {
     WORK_IN_PROGRESS,
     COMMITED

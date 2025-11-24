@@ -53,6 +53,14 @@
 #define PORT 4444
 #define MAX_CLIENTS 10
 
+#define BLOCK_FILENAME_FORMAT "block%04d.dat"
+#define METADATA_FILENAME "metadata.config"
+#define LOGICAL_BLOCKS_DIR "logical_blocks"
+#define PHYSICAL_BLOCKS_DIR "physical_blocks"
+#define FILES_DIR "files"
+#define BLOCK_SIZE_BYTES 4096
+
+
 // Variables compartidas
 extern char* instruccion_global;
 extern bool instruccion_disponible;
@@ -170,42 +178,43 @@ typedef enum
 
     //Operaciones Archivos
     OP_CREATE = 200,
-    OP_READ = 201, 
-    OP_WRITE = 202,
-    OP_TRUNCATE = 203,
-    OP_DELETE = 204,
-    OP_TAG = 205,
-    OP_COMMIT = 206,
-    OP_FLUSH = 207,
-    OP_END = 208,
+    END = 201, 
+    OP_READ = 202, 
+    OP_WRITE = 203,
+    OP_TRUNCATE = 204,
+    OP_DELETE = 205,
+    OP_TAG = 206,
+    OP_COMMIT = 207,
+    OP_FLUSH = 208,
+    OP_END = 209,  // Para Storage
 
     //Respuestas
-    OP_OK=209,
-    OP_ERROR=1,
+    OP_OK = 210,
+    OP_ERROR = 211,
 
-    RESULTADO_READ=210,
-    OP_PROGRAM_COUNTER=300,
-    MENSAJE,
-    PAQUETE,
-    MENSAJE_LECTURA,
-    QUERY_FINALIZADA,
-    DESALOJAR_QUERY,
-    SOLICITUD_INSTRUCCION,
-    ESPERANDO_ARCHIVO,
-    EJECUTAR_QUERY,
-    INSTRUCCION_PROCESADA,
-    MASTER,
-    WORKER,
-    STORAGE,
-    QUERY,
-    QUERY_CONTROL=13,
-    READ,
+    RESULTADO_READ = 212,
+    OP_PROGRAM_COUNTER = 300,
+    MENSAJE_LECTURA = 303,
+    QUERY_FINALIZADA = 304,
+    DESALOJAR_QUERY = 305,
+    EJECUTAR_QUERY = 306,
+    ERROR_EJECUCION = 307,
+    
+    //Identificadores de módulos
+    MENSAJE = 10,
+    PAQUETE = 11,
+    MASTER = 12,
+    WORKER = 13,
+    STORAGE = 14,
+    QUERY_CONTROL = 15,
+    
+    //Otros
+    ASSIGN_QUERY = 104,
+    READ = 400,
     DUMP_MEMORY,    
     EXIT,
     SYSCALL_ERROR,
-    SYSCALL_OK,
-    ERROR_EJECUCION,
-    ASSIGN_QUERY = 104
+    SYSCALL_OK
 }op_code;
 
 
