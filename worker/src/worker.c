@@ -13,10 +13,17 @@ static bool IS_MOCK = false;
 
 // INICIALIZACION
 void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
+    // Primero inicializar el logger
     iniciar_logger_worker();
-    config = iniciar_config(config_path);
     
-    // Verificar si existe MODE en la configuración (no asumir que siempre existe)
+    // Luego cargar configuración
+    config = iniciar_config(config_path);
+    if (config == NULL) {
+        log_error(logger, "Error fatal: No se pudo cargar la configuración");
+        exit(1);
+    }
+    
+    // Verificar si existe MODE en la configuración
     if (config_has_property(config, "MODE")) {
         const char* mode = config_get_string_value(config, "MODE");
         IS_MOCK = (mode && strcmp(mode, "MOCK") == 0);
@@ -24,12 +31,39 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
             log_info(logger, "Modo MOCK activado - Conexiones reales deshabilitadas");
         }
     } else {
-        IS_MOCK = false; // Por defecto, modo real
+        IS_MOCK = false;
         log_info(logger, "Modo REAL activado - Conectando a módulos reales");
     }
 
     WORKER_ID = strdup(worker_id);
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
+    
+    // DEBUG: Mostrar propiedades cargadas (aquí SÍ podemos usar logger)
+    log_info(logger, "=== DEBUG: Propiedades Worker cargadas ===");
+    
+    char* propiedades[] = {
+        "IP_MASTER", "PUERTO_MASTER", "IP_STORAGE", "PUERTO_STORAGE",
+        "TAM_MEMORIA", "RETARDO_MEMORIA", "ALGORITMO_REEMPLAZO", 
+        "PATH_QUERIES", "LOG_LEVEL", "MODE"
+    };
+    
+    for (int i = 0; i < 10; i++) {
+        if (config_has_property(config, propiedades[i])) {
+            if (strcmp(propiedades[i], "TAM_MEMORIA") == 0 || 
+                strcmp(propiedades[i], "RETARDO_MEMORIA") == 0 ||
+                strcmp(propiedades[i], "PUERTO_MASTER") == 0 ||
+                strcmp(propiedades[i], "PUERTO_STORAGE") == 0) {
+                int valor = config_get_int_value(config, propiedades[i]);
+                log_info(logger, "  %s = %d", propiedades[i], valor);
+            } else {
+                char* valor = config_get_string_value(config, propiedades[i]);
+                log_info(logger, "  %s = %s", propiedades[i], valor ? valor : "NULL");
+            }
+        } else {
+            log_warning(logger, "  %s = NO ENCONTRADO", propiedades[i]);
+        }
+    }
+    log_info(logger, "=== FIN DEBUG ===");
 }
 
 void iniciar_logger_worker(void)
@@ -43,63 +77,64 @@ void iniciar_logger_worker(void)
     log_info(logger, "Logger del Worker inicializado");
 }
 
+
+
 t_config* iniciar_config(char* config_path)
 {	
-    // Primero buscar el archivo de configuración en ubicaciones relativas
+    printf("Archivo de configuración solicitado: %s\n", config_path);
+    
+    // Obtener directorio actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+    }
+
+    // Intentar abrir el archivo directamente primero
+    FILE* archivo_encontrado = fopen(config_path, "r");
+    if (archivo_encontrado != NULL) {
+        printf("✓ Archivo encontrado en: %s\n", config_path);
+        fclose(archivo_encontrado);
+        
+        t_config* nuevo_config = config_create(config_path);
+        if(nuevo_config != NULL){
+            printf("Configuración cargada exitosamente desde: %s\n", config_path);
+            return nuevo_config;
+        }
+    }
+
+    // Si no se encuentra, buscar en ubicaciones comunes
+    printf("Buscando en ubicaciones alternativas...\n");
+    
     char* ubicaciones[] = {
-        (char*)config_path,           // Ruta original
-        "../worker.config",           // Un nivel arriba (desde bin/)
-        "../../worker/worker.config", // Desde raíz del proyecto  
-        "./worker.config",            // Directorio actual
-        "worker.config",              // Solo el nombre
+        config_path,
+        "./worker1.config",
+        "../worker1.config", 
+        "../../worker1.config",
+        "../../../worker1.config",
+        "../../worker/worker1.config",
+        "../../../worker/worker1.config",
+        "../config/worker1.config",
+        "../../config/worker1.config", 
         NULL
     };
     
-    FILE* archivo_encontrado = NULL;
-    char* ruta_final = NULL;
-    
     for (int i = 0; ubicaciones[i] != NULL; i++) {
+        printf("  Probando: %s\n", ubicaciones[i]);
         archivo_encontrado = fopen(ubicaciones[i], "r");
         if (archivo_encontrado != NULL) {
-            ruta_final = ubicaciones[i];
-            log_info(logger, "Archivo de configuración encontrado en: %s", ruta_final);
+            printf("✓ Archivo encontrado en: %s\n", ubicaciones[i]);
             fclose(archivo_encontrado);
-            break;
+            
+            t_config* nuevo_config = config_create(ubicaciones[i]);
+            if(nuevo_config != NULL){
+                printf("Configuración cargada exitosamente\n");
+                return nuevo_config;
+            }
         }
     }
     
-    if (ruta_final == NULL) {
-        log_error(logger, "Error: No se pudo encontrar worker.config en ninguna ubicación");
-        return NULL;
-    }
-
-	t_config* nuevo_config = config_create(ruta_final);
-
-	if(nuevo_config == NULL){
-		log_error(logger, "Error al cargar el config desde: %s", ruta_final);
-		return NULL;
-	}
-
-    // DEBUG: Mostrar propiedades cargadas
-    log_info(logger, "=== DEBUG: Propiedades Worker cargadas ===");
-    
-    char* propiedades[] = {
-        "IP_MASTER", "PUERTO_MASTER", "IP_STORAGE", "PUERTO_STORAGE",
-        "TAM_MEMORIA", "RETARDO_MEMORIA", "ALGORITMO_REEMPLAZO", 
-        "PATH_QUERIES", "LOG_LEVEL"
-    };
-    
-    for (int i = 0; i < 9; i++) {
-        if (config_has_property(nuevo_config, propiedades[i])) {
-            char* valor = config_get_string_value(nuevo_config, propiedades[i]);
-            log_info(logger, "  %s = %s", propiedades[i], valor ? valor : "NULL");
-        } else {
-            log_warning(logger, "  %s = NO ENCONTRADO", propiedades[i]);
-        }
-    }
-    log_info(logger, "=== FIN DEBUG ===");
-
-	return nuevo_config;
+    fprintf(stderr, "Error: No se pudo encontrar '%s' en ninguna ubicación\n", config_path);
+    return NULL;
 }
 
 void iniciar_memoria(){
