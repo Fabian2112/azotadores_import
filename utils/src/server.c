@@ -774,3 +774,159 @@ char* recibir_mensaje_error(int socket) {
     
     return mensaje;
 }
+
+void debug_recibir_tamaño_buffer(t_log* logger, int socket_qc) {
+    // Leer los primeros 8 bytes crudos del socket
+    unsigned char buffer_crudo[8];
+    ssize_t bytes = recv(socket_qc, buffer_crudo, sizeof(buffer_crudo), MSG_PEEK);
+    
+    if (bytes >= 4) {
+        log_info(logger, "🔍 DEBUG - Primeros 4 bytes crudos del buffer:");
+        for (int i = 0; i < 4 && i < bytes; i++) {
+            log_info(logger, "  Byte[%d]: 0x%02X (%u decimal)", i, buffer_crudo[i], buffer_crudo[i]);
+        }
+        
+        // Interpretar como int
+        int tamaño_int;
+        memcpy(&tamaño_int, buffer_crudo, sizeof(int));
+        log_info(logger, "🔍 DEBUG - Interpretado como int: %d", tamaño_int);
+        
+        // Interpretar como uint32_t con ntohl
+        uint32_t tamaño_network;
+        memcpy(&tamaño_network, buffer_crudo, sizeof(uint32_t));
+        uint32_t tamaño_host = ntohl(tamaño_network);
+        log_info(logger, "🔍 DEBUG - Interpretado como uint32_t (ntohl): %u", tamaño_host);
+    }
+}
+
+t_list* deserializar_paquete(void* buffer, uint32_t buffer_size, t_log* logger) {
+    if (buffer == NULL || buffer_size == 0) {
+        if (logger) log_error(logger, "Buffer inválido en deserializar_paquete");
+        return NULL;
+    }
+    
+    t_list* elementos = list_create();
+    size_t desplazamiento = 0;
+    
+    while (desplazamiento < buffer_size) {
+        // Verificar que hay espacio suficiente para el tamaño del elemento
+        if (desplazamiento + sizeof(int) > buffer_size) {
+            if (logger) log_error(logger, "Error: buffer corrupto al leer tamaño del elemento en desplazamiento %zu", desplazamiento);
+            list_destroy_and_destroy_elements(elementos, free);
+            return NULL;
+        }
+        
+        // Leer el tamaño del siguiente elemento
+        int tamanio_elemento;
+        memcpy(&tamanio_elemento, (char*)buffer + desplazamiento, sizeof(int));
+        desplazamiento += sizeof(int);
+        
+        if (logger) log_debug(logger, "Tamaño del elemento: %d", tamanio_elemento);
+        
+        // Validar tamaño del elemento
+        if (tamanio_elemento <= 0 || tamanio_elemento > 1024) { // Máximo 1KB por elemento
+            if (logger) log_error(logger, "Error: tamaño de elemento inválido: %d", tamanio_elemento);
+            list_destroy_and_destroy_elements(elementos, free);
+            return NULL;
+        }
+        
+        if (desplazamiento + (size_t)tamanio_elemento > buffer_size) {
+            if (logger) log_error(logger, "Error: tamaño de elemento excede el buffer. Elemento: %d, Disponible: %zu", 
+                                 tamanio_elemento, buffer_size - desplazamiento);
+            list_destroy_and_destroy_elements(elementos, free);
+            return NULL;
+        }
+        
+        // Leer el contenido del elemento
+        char* elemento = malloc(tamanio_elemento);
+        if (elemento == NULL) {
+            if (logger) log_error(logger, "Error: no se pudo allocar memoria para elemento de %d bytes", tamanio_elemento);
+            list_destroy_and_destroy_elements(elementos, free);
+            return NULL;
+        }
+        
+        memcpy(elemento, (char*)buffer + desplazamiento, tamanio_elemento);
+        desplazamiento += tamanio_elemento;
+        
+        // Agregar a la lista
+        list_add(elementos, elemento);
+        
+        if (logger) log_debug(logger, "Elemento %d agregado a la lista", list_size(elementos));
+    }
+    
+    if (logger) {
+        log_info(logger, "Paquete deserializado exitosamente - %d elementos, tamaño total: %u bytes", 
+                list_size(elementos), buffer_size);
+    }
+    
+    return elementos;
+}
+
+t_list* recibir_paquete_mejorado(t_log* logger, int socket_cliente) {
+    if (socket_cliente <= 0) {
+        if (logger) log_error(logger, "Error: socket inválido: %d", socket_cliente);
+        return NULL;
+    }
+    
+    // 1. Recibir tamaño total del buffer
+    uint32_t buffer_size_network;
+    ssize_t bytes_recv = recv(socket_cliente, &buffer_size_network, sizeof(uint32_t), MSG_WAITALL);
+    
+    if (bytes_recv <= 0) {
+        if (bytes_recv == 0) {
+            if (logger) log_warning(logger, "Cliente cerró la conexión");
+        } else {
+            if (logger) log_error(logger, "Error al recibir tamaño del buffer: %s", strerror(errno));
+        }
+        return NULL;
+    }
+    
+    uint32_t buffer_size = ntohl(buffer_size_network);
+    if (logger) log_info(logger, "Tamaño de buffer recibido: %u bytes", buffer_size);
+    
+    // Validar tamaño razonable
+    if (buffer_size == 0) {
+        if (logger) log_warning(logger, "Paquete vacío recibido");
+        return list_create();
+    }
+    
+    if (buffer_size > 1000000) { // 1MB máximo
+        if (logger) log_error(logger, "Tamaño de buffer excesivamente grande: %u bytes", buffer_size);
+        return NULL;
+    }
+    
+    // 2. Recibir buffer completo
+    void* buffer = malloc(buffer_size);
+    if (buffer == NULL) {
+        if (logger) log_error(logger, "Error al allocar %u bytes para buffer", buffer_size);
+        return NULL;
+    }
+    
+    bytes_recv = recv(socket_cliente, buffer, buffer_size, MSG_WAITALL);
+    
+    if (bytes_recv <= 0) {
+        if (logger) log_error(logger, "Error al recibir buffer: %s", strerror(errno));
+        free(buffer);
+        return NULL;
+    }
+    
+    if ((uint32_t)bytes_recv != buffer_size) {
+        if (logger) log_error(logger, "Buffer incompleto: %zd/%u bytes", bytes_recv, buffer_size);
+        free(buffer);
+        return NULL;
+    }
+    
+    if (logger) log_info(logger, "✅ Buffer recibido correctamente (%u bytes)", buffer_size);
+    
+    // 3. Deserializar usando la nueva función
+    t_list* elementos = deserializar_paquete(buffer, buffer_size, logger);
+    free(buffer);
+    
+    if (elementos == NULL) {
+        if (logger) log_error(logger, "❌ Error al deserializar paquete");
+        return NULL;
+    }
+    
+    if (logger) log_info(logger, "✅ Paquete deserializado - %d elementos", list_size(elementos));
+    return elementos;
+}

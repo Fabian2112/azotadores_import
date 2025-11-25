@@ -29,8 +29,9 @@ char* recibir_string(int socket_cliente, t_log* logger);
 void* handle_client(void* arg);
 void enviar_ok(int socket_cliente);
 
-
-//void eliminar_paquete(t_paquete* paquete);
+void debug_recibir_tamaño_buffer(t_log* logger, int socket_qc);
+t_list* recibir_paquete_mejorado(t_log* logger, int socket_cliente);
+void eliminar_paquete(t_paquete* paquete);
 
 
 

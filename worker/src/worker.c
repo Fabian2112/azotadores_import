@@ -10,6 +10,7 @@ int socket_master  = -1;
 uint32_t WORKER_BLOCK_SIZE = 0;
 char* WORKER_ID = NULL;
 static bool IS_MOCK = false;
+extern uint32_t current_pc;
 
 // INICIALIZACION
 void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
@@ -492,7 +493,7 @@ void ejecutar_query(t_query* q) {
 
     char* line = NULL;
     size_t len = 0;
-    uint32_t pc = 0;
+    uint32_t pc = q->pc; // ✅ USAR EL PC DE LA QUERY
     bool query_exitosa = true;
 
     // Notificar inicio de query al Master
@@ -512,11 +513,14 @@ void ejecutar_query(t_query* q) {
 
         log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
+        // ✅ ACTUALIZAR current_pc ANTES DE EJECUTAR
+        current_pc = pc;
+        
         // Ejecutar instrucción con control de errores
         if (!ejecutar_instruccion(q->id, line, pc)) {
             log_error(logger, "## Query %u: Error en instrucción, abortando ejecución", q->id);
             query_exitosa = false;
-            break;  // Detener ejecución
+            break;
         }
         
         log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
@@ -528,12 +532,12 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        // Enviar END solo si la query fue exitosa
-        ejecutar_END(q->id);
     } else {
         log_error(logger, "## Query %u: Finalizada con errores.", q->id);
-        // El error ya fue enviado por ejecutar_instruccion
     }
+    
+    // ✅ RESETEAR current_pc después de finalizar
+    current_pc = 0;
 }
 
 // Cleanup

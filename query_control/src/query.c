@@ -22,43 +22,74 @@ void enviar_nueva_query(char* archivo, int prioridad) {
     printf("└────────────────────────────────────────────────┘\n");
     printf("\n");
     
-    // Crear paquete con código de operación QUERY_CONTROL
-    t_paquete* paquete = crear_paquete(QUERY_CONTROL, logger);
+    // 1. PRIMERO enviar el código de operación por separado
+    op_code cod_op = QUERY_CONTROL;
+    log_info(logger, "Enviando código de operación: %d", cod_op);
     
-    if (paquete == NULL) {
-        log_error(logger, "Error al crear paquete para enviar query");
-        printf("✗ Error al crear paquete\n\n");
+    ssize_t bytes_sent = send(query_info_global->socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar código de operación al Master");
+        printf("✗ Error al enviar código de operación\n\n");
+        return;
+    }
+    
+    log_info(logger, "Código de operación enviado exitosamente");
+
+    // 2. CALCULAR TAMAÑO TOTAL DEL PAQUETE
+    int tam_path = strlen(archivo) + 1; // +1 para '\0'
+    uint32_t tam_total = tam_path + sizeof(int); // path + prioridad
+    
+    log_info(logger, "Tamaño del paquete: path=%d bytes + prioridad=%zu bytes = total=%u bytes", 
+             tam_path, sizeof(int), tam_total);
+
+    // 3. ENVIAR TAMAÑO DEL PAQUETE
+    log_info(logger, "Enviando tamaño del paquete: %u bytes", tam_total);
+    bytes_sent = send(query_info_global->socket_master, &tam_total, sizeof(uint32_t), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar tamaño del paquete");
+        printf("✗ Error al enviar tamaño del paquete\n\n");
         return;
     }
 
-    log_info(logger, "Paquete creado - Código OP: %d", QUERY_CONTROL);
-
-    int tam_nombre = strlen(archivo) + 1; // +1 para '\0'
-    log_info(logger, "Agregando nombre de archivo: '%s' (tamaño: %d)", archivo, tam_nombre);
-
-    // Agregar nombre del archivo de query
-    agregar_a_paquete(paquete, archivo, tam_nombre);
+    // 4. ENVIAR DATOS DEL PAQUETE (path + prioridad)
+    log_info(logger, "Enviando datos del paquete...");
     
-    // Agregar prioridad
-    log_info(logger, "Agregando prioridad: %d", prioridad);
-    agregar_a_paquete(paquete, &prioridad, sizeof(int));
+    // Crear buffer temporal para los datos
+    void* buffer_datos = malloc(tam_total);
+    if (buffer_datos == NULL) {
+        log_error(logger, "Error al allocar memoria para buffer de datos");
+        printf("✗ Error de memoria\n\n");
+        return;
+    }
     
-    // Enviar paquete
-    log_info(logger, "Enviando paquete al Master...");
-    enviar_paquete(paquete, query_info_global->socket_master);
+    char* cursor = (char*)buffer_datos;
     
-    log_info(logger, "Paquete enviado exitosamente - Tamaño total: %d bytes", 
-             paquete->buffer->size);
-
-    // Liberar paquete
-    free(paquete->buffer->stream);
-    free(paquete->buffer);
-    free(paquete);
+    // Copiar path (incluyendo el \0)
+    memcpy(cursor, archivo, tam_path);
+    cursor += tam_path;
+    log_info(logger, "Path copiado al buffer: '%s' (%d bytes)", archivo, tam_path);
+    
+    // Copiar prioridad
+    memcpy(cursor, &prioridad, sizeof(int));
+    log_info(logger, "Prioridad copiada al buffer: %d (%zu bytes)", prioridad, sizeof(int));
+    
+    // Enviar datos completos
+    bytes_sent = send(query_info_global->socket_master, buffer_datos, tam_total, MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar datos del paquete");
+        printf("✗ Error al enviar datos del paquete\n\n");
+        free(buffer_datos);
+        return;
+    }
+    
+    log_info(logger, "Datos del paquete enviados exitosamente - Total: %ld bytes", bytes_sent);
+    
+    // Liberar buffer temporal
+    free(buffer_datos);
     
     printf("✓ Query enviada exitosamente al Master\n\n");
     log_info(logger, "Solicitud de Query enviada exitosamente");
 }
-
 
 void* escuchar_respuestas_master(void* args) {
     t_query_info* query_info = (t_query_info*)args;
@@ -520,7 +551,17 @@ void enviar_solicitud_query(t_query_info* query_info) {
     log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d", 
              query_info->archivo_query, query_info->prioridad);
     
-    // Crear paquete con código de operación QUERY_CONTROL
+    // PRIMERO enviar el código de operación por separado
+    op_code cod_op = QUERY_CONTROL;
+    log_info(logger, "Enviando código de operación: %d", cod_op);
+    
+    ssize_t bytes_sent = send(query_info->socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar código de operación al Master");
+        return;
+    }
+    
+    // LUEGO crear y enviar el paquete con los datos
     t_paquete* paquete = crear_paquete(QUERY_CONTROL, logger);
     
     if (paquete == NULL) {
@@ -529,14 +570,10 @@ void enviar_solicitud_query(t_query_info* query_info) {
     }
 
     log_info(logger, "Paquete creado - Código OP: %d", QUERY_CONTROL);
-    
 
-    int tam_nombre = strlen(query_info->archivo_query) + 1; // +1 para '\0'
-    log_info(logger, "Agregando nombre de archivo: '%s' (tamaño real: %ld, con null terminator: %d)", 
-             query_info->archivo_query, 
-             strlen(query_info->archivo_query),
-             tam_nombre);
-
+    int tam_nombre = strlen(query_info->archivo_query) + 1;
+    log_info(logger, "Agregando nombre de archivo: '%s' (tamaño: %d)", 
+             query_info->archivo_query, tam_nombre);
 
     // Agregar nombre del archivo de query
     agregar_a_paquete(paquete, query_info->archivo_query, tam_nombre);
@@ -553,9 +590,7 @@ void enviar_solicitud_query(t_query_info* query_info) {
              paquete->buffer->size);
 
     // Liberar paquete
-    free(paquete->buffer->stream);
-    free(paquete->buffer);
-    free(paquete);
+    eliminar_paquete(paquete);
     
     log_info(logger, "Solicitud de Query enviada exitosamente");
 }

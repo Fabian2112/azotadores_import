@@ -77,14 +77,34 @@ static void enviar_string_storage(const char* str, int socket) {
 
 // Función auxiliar para enviar PC al Storage
 static void enviar_pc_a_storage(uint32_t pc, int socket) {
+    // ✅ VERIFICAR QUE EL SOCKET SEA VÁLIDO
+    if (socket < 0) {
+        log_warning(logger, "Socket de storage inválido, saltando envío de PC");
+        return;
+    }
+
+    // ✅ LOG MEJORADO
+    log_info(logger, "📤 Enviando PC al Storage: %u", pc);
+    
     // Enviar código especial para PC primero
-    int cod_op_pc = htonl(OP_PROGRAM_COUNTER); // Definir OP_PROGRAM_COUNTER = 300 o similar
-    send(socket, &cod_op_pc, sizeof(int), MSG_NOSIGNAL);
+    int cod_op_pc = htonl(OP_PROGRAM_COUNTER); // OP_PROGRAM_COUNTER debe ser 300
+    ssize_t bytes_sent = send(socket, &cod_op_pc, sizeof(int), MSG_NOSIGNAL);
+    
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar código OP_PROGRAM_COUNTER al Storage");
+        return;
+    }
     
     // Luego enviar el valor del PC
     uint32_t pc_network = htonl(pc);
-    send(socket, &pc_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    log_debug(logger, "PC enviado al Storage: %u", pc);
+    bytes_sent = send(socket, &pc_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar valor de PC al Storage");
+        return;
+    }
+    
+    log_info(logger, "✅ PC enviado exitosamente al Storage: %u", pc);
 }
 
 
@@ -545,8 +565,10 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (pag=%u, offset=%u)", 
              id, file_tag, direccion, size, nro_pagina, offset);
 
-    // ENVIAR PC
-    enviar_pc_a_storage(current_pc, socket_storage);
+    // ✅ ENVIAR PC ACTUALIZADO
+    if (socket_storage >= 0) {
+        enviar_pc_a_storage(current_pc, socket_storage);
+    }
 
     // Enviar código de operación READ al Storage
     int cod_op = OP_READ;
@@ -591,7 +613,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         return false;
     }
     
-    log_info(logger, "Página enviada al Storage: %u", nro_pagina);
+    log_info(logger, "Página enviada al Storage: %u (PC: %u)", nro_pagina, current_pc);
 
     // ESPERAR RESPUESTA DEL STORAGE
     log_info(logger, "Esperando respuesta del Storage...");
@@ -604,8 +626,8 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         return false;
     }
 
-    log_info(logger, "Página %u de %s recibida desde Storage (%u bytes)", 
-             nro_pagina, file_tag, resp_buffer->size);
+    log_info(logger, "Página %u de %s recibida desde Storage (%u bytes, PC: %u)", 
+             nro_pagina, file_tag, resp_buffer->size, current_pc);
 
     // Extraer datos solicitados
     if (offset + size > BLOCK_SIZE_BYTES) {
@@ -625,8 +647,8 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     memcpy(buffer, (char*)resp_buffer->stream + offset, size);
     buffer[size] = '\0';
 
-    log_info(logger, "READ %s -> '%s' (pag=%u, offset=%u, size=%u)", 
-             file_tag, buffer, nro_pagina, offset, size);
+    log_info(logger, "READ %s -> '%s' (pag=%u, offset=%u, size=%u, PC=%u)", 
+             file_tag, buffer, nro_pagina, offset, size, current_pc);
 
     // ENVIAR RESULTADO AL MASTER
     enviar_resultado_read_a_master(id, buffer, size);
@@ -776,19 +798,27 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     return resultado;
 }
 
+// En queryHelper.c - Simplificar ejecutar_END
+
 bool ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
+
+    // ✅ ENVIAR PC FINAL AL STORAGE ANTES DE FINALIZAR
+    if (socket_storage >= 0) {
+        log_info(logger, "Enviando PC final al Storage: %u", current_pc);
+        enviar_pc_a_storage(current_pc, socket_storage);
+    }
 
     // 1. Enviar END al Master (201)
     op_code cod_op = END;
     ssize_t bytes_sent = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
     
     if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar END al Master para query %u", id);
+        log_error(logger, "❌ Error al enviar END al Master para query %u", id);
         return false;
-    } else {
-        log_info(logger, "END (201) enviado al Master para query %u", id);
     }
+    
+    log_info(logger, "✅ END (201) enviado al Master para query %u (PC: %u)", id, current_pc);
 
     // 2. Informar al Storage con OP_END (209) si está conectado
     if (socket_storage != -1) {
@@ -804,13 +834,13 @@ bool ejecutar_END(uint32_t id) {
             send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
             send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
             
-            log_info(logger, "OP_END (209) enviado al Storage para worker %s", WORKER_ID);
+            log_info(logger, "✅ OP_END (209) enviado al Storage para worker %s", WORKER_ID);
         }
     }
 
-    // 3. Limpiar memoria específica de la query si es necesario
-    // memory_limpiar_query(id); // Si tienes esta función
+    log_info(logger, "✅ Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
     
-    log_info(logger, "Query %u finalizada correctamente con END", id);
+    // ✅ NO RESETEAR current_pc aquí - se hace en ejecutar_query
+    
     return true;
 }
