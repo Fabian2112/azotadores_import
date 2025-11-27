@@ -20,4 +20,5 @@ size_t bitmap_count_used(bitmap_t* bitmap);
 bool bitmap_save(bitmap_t* bitmap);
 bool bitmap_sync(bitmap_t* bitmap);
 
+
 #endif

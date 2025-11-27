@@ -375,104 +375,72 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
 }
 
 static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
-    uint32_t direccion = (uint32_t)atoi(direccion_str);
-    uint32_t nro_pagina = direccion / WORKER_BLOCK_SIZE;
-    uint32_t offset = direccion % WORKER_BLOCK_SIZE;
+    uint32_t offset = (uint32_t)atoi(direccion_str);
+    uint32_t size = strlen(contenido); // o el tamaño que defina el enunciado
 
-    log_info(logger, "## Query %u: Ejecutar WRITE %s dir=%u (pag=%u, offset=%u) contenido='%s'", 
-             id, file_tag, direccion, nro_pagina, offset, contenido);
+    log_info(logger, "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'", 
+             id, file_tag, offset, size, contenido);
 
-    // Parsear file_tag en filename y tag
+    // Parsear filename:tag
     char* filename;
     char* tag;
     parse_file_tag(file_tag, &filename, &tag);
-    
-    log_info(logger, "WRITE Storage parseado: filename='%s', tag='%s', pagina=%u", filename, tag, nro_pagina);
-
-    log_info(logger, "Enviando WRITE para %s:%s al Storage - página %u", filename, tag, nro_pagina);
 
     // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
 
-    // Enviar código de operación WRITE al Storage
+    // Enviar código de operación WRITE
     int cod_op_write = htonl(OP_WRITE);
     if (send(socket_storage, &cod_op_write, sizeof(int), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error al enviar OP_WRITE al Storage");
-        free(filename);
-        free(tag);
+        log_error(logger, "Error al enviar OP_WRITE");
+        free(filename); free(tag);
         return false;
     }
 
-    log_info(logger, "Enviando WRITE para %s:%s al Storage", filename, tag);
-    
     // Enviar filename
     enviar_string_storage(filename, socket_storage);
-    
+
     // Enviar tag
     enviar_string_storage(tag, socket_storage);
-    
-    // Enviar número de página
-    uint32_t pagina_network = htonl(nro_pagina);
-    if (send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error al enviar número de página");
-        free(filename);
-        free(tag);
+
+    // Enviar offset (uint32_t)
+    uint32_t offset_net = htonl(offset);
+    if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error al enviar offset");
+        free(filename); free(tag);
         return false;
-    }
-    
-    // Enviar datos
-    size_t block_size = BLOCK_SIZE_BYTES;
-    void* data = malloc(block_size);
-    if (!data) {
-        log_error(logger, "Error al allocar datos para WRITE Storage");
-        free(filename);
-        free(tag);
-        return false;
-    }
-    
-    // Simular datos
-    memset(data, 0, block_size);
-    if (contenido) {
-        size_t len = strlen(contenido);
-        if (len > block_size) len = block_size;
-        memcpy(data, contenido, len);
     }
 
-    // Enviar tamaño de datos
-    uint32_t data_size_network = htonl((uint32_t)block_size);
-    if (send(socket_storage, &data_size_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error enviando tamaño de datos");
-        free(data);
-        free(filename);
-        free(tag);
+    // Enviar tamaño real del contenido
+    uint32_t size_net = htonl(size);
+    if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error al enviar size");
+        free(filename); free(tag);
         return false;
     }
-    
-    // Enviar datos
-    if (send(socket_storage, data, block_size, MSG_NOSIGNAL) != (ssize_t)block_size) {
-        log_error(logger, "Error enviando datos en WRITE Storage");
-        free(data);
-        free(filename);
-        free(tag);
-        return false;
-    }
-    
-    free(data);
 
-    // Esperar respuesta del Storage
+    // Enviar los datos (solo size bytes, no un bloque completo)
+    if (send(socket_storage, contenido, size, MSG_NOSIGNAL) != (ssize_t)size) {
+        log_error(logger, "Error al enviar datos de WRITE");
+        free(filename); free(tag);
+        return false;
+    }
+
+    // Esperar respuesta
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
-    
-    if (resultado) {
-        log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
-    } else {
+
+    if (!resultado) {
         log_error(logger, "Fallo WRITE Storage %s:%s", filename, tag);
         enviar_error_a_master(id, "WRITE falló");
+    } else {
+        log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
     }
-    
+
     free(filename);
     free(tag);
     return resultado;
 }
+
 
 static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);

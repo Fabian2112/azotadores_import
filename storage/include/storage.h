@@ -39,7 +39,7 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
 
 void manejar_create_file(int socket_cliente);
 void manejar_read_page(int socket_cliente);
-void manejar_write_page(int socket_cliente);
+void manejar_write_file(int socket_cliente);
 void manejar_truncate_file(int socket_cliente);
 void manejar_delete_file(int socket_cliente);
 void manejar_tag_file(int socket_cliente);
@@ -52,5 +52,6 @@ int initialize_fresh_storage(storage_t* storage);
 int load_existing_storage(storage_t* storage);
 void apply_operation_delay(storage_t* storage);
 void apply_block_access_delay(storage_t* storage, size_t block_count);
+int reservar_bloque_libre(storage_t* storage);
 
 #endif
