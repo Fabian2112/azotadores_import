@@ -123,7 +123,7 @@ typedef struct {
 
 typedef struct {
     t_config* superblock;
-    t_config* blocks_hash_index;
+    t_dictionary* blocks_hash_index;
     t_config* storage_config;
     char root_path[MAX_PATH_LENGTH];
     size_t block_size;

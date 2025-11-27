@@ -59,6 +59,63 @@ void apply_block_access_delay(storage_t* storage, size_t block_count) {
     }
 }
 
+// Función para cargar hashes desde archivo al diccionario
+static t_dictionary* cargar_hash_index(const char* path) {
+    t_dictionary* dict = dictionary_create();
+    
+    FILE* file = fopen(path, "r");
+    if (!file) {
+        log_warning(logger, "No se pudo abrir blocks_hash_index.config, creando nuevo");
+        return dict;
+    }
+    
+    char line[512];
+    while (fgets(line, sizeof(line), file)) {
+        // Remover salto de línea
+        line[strcspn(line, "\n")] = '\0';
+        
+        // Ignorar líneas vacías
+        if (strlen(line) == 0) continue;
+        
+        // Buscar el '='
+        char* separator = strchr(line, '=');
+        if (separator) {
+            *separator = '\0';
+            char* hash = line;
+            char* block_name = separator + 1;
+            
+            // Agregar al diccionario (duplicar strings)
+            dictionary_put(dict, hash, strdup(block_name));
+            log_debug(logger, "Hash cargado: %s -> %s", hash, block_name);
+        }
+    }
+    
+    fclose(file);
+    return dict;
+}
+
+// Función para guardar hashes del diccionario al archivo
+static int guardar_hash_index(t_dictionary* dict, const char* path) {
+    FILE* file = fopen(path, "w");
+    if (!file) {
+        log_error(logger, "Error al abrir blocks_hash_index.config para escritura: %s", 
+                 strerror(errno));
+        return -1;
+    }
+    
+    // Función auxiliar para iterar
+    void escribir_entrada(char* key, void* value) {
+        fprintf(file, "%s=%s\n", key, (char*)value);
+        log_debug(logger, "Hash guardado: %s=%s", key, (char*)value);
+    }
+    
+    dictionary_iterator(dict, escribir_entrada);
+    
+    fclose(file);
+    log_info(logger, "blocks_hash_index.config guardado exitosamente");
+    return 0;
+}
+
 
 // FUNCIONES DE INICIALIZACION Y DESTRUCCION
 storage_t* inicializar_storage(const char* config_path) {
@@ -564,12 +621,18 @@ static int remove_directory_recursive(const char* path) {
     return result;
 }
 
+// Usando MD5 según especificación
+char* calculate_block_hash_md5(const void* data, size_t size) {
+    // Usar la función de commons directamente
+    char* hash = crypto_md5((unsigned char*)data, size);
+    return hash; // Ya viene en formato hexadecimal (32 caracteres)
+}
+
 // Crear el initial_file con tag BASE
 int create_initial_file(storage_t* storage) {
     log_info(logger, "Creando initial_file con tag BASE...");
     
     // 1. CREAR BLOQUE FÍSICO 0
-
     char block0_path[MAX_PATH_LENGTH * 2];
     int written = snprintf(block0_path, sizeof(block0_path), "%s/%s/block0000.dat", 
              storage->root_path, PHYSICAL_BLOCKS_DIR);
@@ -599,87 +662,63 @@ int create_initial_file(storage_t* storage) {
     memset(zero_block, '0', storage->block_size);
     
     ssize_t bytes_written = write(fd, zero_block, storage->block_size);
-    free(zero_block);
     close(fd);
     
-    if (bytes_written != storage->block_size) {
-        log_error(logger, "Error al escribir bloque físico 0: %zd bytes de %zu", bytes_written, storage->block_size);
+    if (bytes_written != (ssize_t)storage->block_size) {
+        log_error(logger, "Error al escribir bloque físico 0: %zd bytes de %zu", 
+                  bytes_written, storage->block_size);
+        free(zero_block);
         return -1;
     }
     
-    log_info(logger, "Bloque físico 0 creado exitosamente (%zu bytes llenos de '0')", storage->block_size);
-    
+    log_info(logger, "Bloque físico 0 creado exitosamente (%zu bytes llenos de '0')", 
+             storage->block_size);
 
     // 2. RESERVAR BLOQUE 0 EN BITMAP
-
     bitmap_set(storage->bitmap, 0, true);
     if (!bitmap_save(storage->bitmap)) {
         log_error(logger, "Error al guardar bitmap después de reservar bloque 0");
+        free(zero_block);
         return -1;
     }
     
     log_info(logger, "Bloque 0 reservado en bitmap");
 
-
     // 3. CALCULAR HASH Y AGREGAR AL ÍNDICE
-
-    // Leer el archivo y calcular hash correctamente
-    char* file_content = malloc(storage->block_size);
-    if (!file_content) {
-        log_error(logger, "Error al allocar memoria para leer bloque 0");
-        return -1;
-    }
-    
-    // Leer el contenido del bloque para calcular hash
-    fd = open(block0_path, O_RDONLY);
-    if (fd == -1) {
-        log_error(logger, "Error al abrir bloque 0 para calcular hash: %s", strerror(errno));
-        free(file_content);
-        return -1;
-    }
-    
-    ssize_t bytes_read = read(fd, file_content, storage->block_size);
-    close(fd);
-    
-    if (bytes_read != storage->block_size) {
-        log_error(logger, "Error al leer bloque 0 para calcular hash: %zd bytes de %zu", bytes_read, storage->block_size);
-        free(file_content);
-        return -1;
-    }
-    
-    char* hash = crypto_md5(file_content, storage->block_size);
-    free(file_content);
+    // ✅ USAR zero_block que ya tiene el contenido en memoria (más eficiente)
+    char* hash = crypto_md5((unsigned char*)zero_block, storage->block_size);
+    free(zero_block); // ✅ Liberar después de calcular hash
     
     if (!hash) {
         log_error(logger, "Error al calcular hash del bloque 0");
         return -1;
     }
     
-    // Agregar al índice de hashes
-    config_set_value(storage->blocks_hash_index, hash, "block0000");
+    log_info(logger, "Hash calculado del bloque 0: %s", hash);
     
-    // Guardar índice de hashes
+    // ✅ Agregar al diccionario (usando strdup para duplicar "block0000")
+    dictionary_put(storage->blocks_hash_index, hash, strdup("block0000"));
+    log_info(logger, "Hash agregado al diccionario: %s -> block0000", hash);
+
+    // ✅ Guardar en archivo usando la función auxiliar
     char hash_index_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(hash_index_path, sizeof(hash_index_path), "%s/blocks_hash_index.config", storage->root_path);
+    written = snprintf(hash_index_path, sizeof(hash_index_path), 
+                      "%s/blocks_hash_index.config", storage->root_path);
+    
     if (written < 0 || written >= (int)sizeof(hash_index_path)) {
         log_error(logger, "Ruta demasiado larga para blocks_hash_index.config");
         free(hash);
         return -1;
     }
     
-    // Guardar el archivo de índice
-    FILE* hash_file = fopen(hash_index_path, "w");
-    if (!hash_file) {
-        log_error(logger, "Error al crear blocks_hash_index.config: %s", strerror(errno));
+    // ✅ Usar la función auxiliar para guardar
+    if (guardar_hash_index(storage->blocks_hash_index, hash_index_path) != 0) {
+        log_error(logger, "Error al guardar blocks_hash_index.config");
         free(hash);
         return -1;
     }
     
-    // Escribir manualmente el hash en el archivo
-    fprintf(hash_file, "%s=block0000\n", hash);
-    fclose(hash_file);
-    
-    log_info(logger, "Hash del bloque 0 agregado al índice: %s", hash);
+    log_info(logger, "Hash del bloque 0 guardado en archivo: %s", hash);
     free(hash);
     
     // 4. CREAR ESTRUCTURA DE initial_file
@@ -717,7 +756,8 @@ int create_initial_file(storage_t* storage) {
 
     // 4.3 Crear directorio logical_blocks
     char logical_blocks_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(logical_blocks_path, sizeof(logical_blocks_path), "%s/%s", base_tag_path, LOGICAL_BLOCKS_DIR);
+    written = snprintf(logical_blocks_path, sizeof(logical_blocks_path), "%s/%s", 
+                      base_tag_path, LOGICAL_BLOCKS_DIR);
     
     if (written < 0 || written >= (int)sizeof(logical_blocks_path)) {
         log_error(logger, "Ruta demasiado larga para logical_blocks");
@@ -731,9 +771,9 @@ int create_initial_file(storage_t* storage) {
     }
 
     // 5. CREAR METADATA.CONFIG
-
     char metadata_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s", base_tag_path, METADATA_FILENAME);
+    written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s", 
+                      base_tag_path, METADATA_FILENAME);
     
     if (written < 0 || written >= (int)sizeof(metadata_path)) {
         log_error(logger, "Ruta demasiado larga para metadata.config");
@@ -758,9 +798,12 @@ int create_initial_file(storage_t* storage) {
     }
     
     // Configurar valores según especificación
-    config_set_value(metadata, "TAMAÑO", string_itoa(storage->block_size)); // 1 bloque de tamaño completo
-    config_set_value(metadata, "BLOCKS", "[0]"); // Solo bloque físico 0
-    config_set_value(metadata, "ESTADO", "COMMITED"); // Confirmado según especificación
+    char* size_str = string_itoa(storage->block_size);
+    config_set_value(metadata, "TAMAÑO", size_str);
+    free(size_str);
+    
+    config_set_value(metadata, "BLOCKS", "[0]");
+    config_set_value(metadata, "ESTADO", "COMMITED");
     
     if (!config_save(metadata)) {
         log_error(logger, "Error al guardar metadata de initial_file");
@@ -772,9 +815,9 @@ int create_initial_file(storage_t* storage) {
     log_info(logger, "metadata.config creado exitosamente");
 
     // 6. CREAR HARD LINK DEL BLOQUE LÓGICO
-
     char logical_block_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(logical_block_path, sizeof(logical_block_path), "%s/000000.dat", logical_blocks_path);
+    written = snprintf(logical_block_path, sizeof(logical_block_path), "%s/000000.dat", 
+                      logical_blocks_path);
     
     if (written < 0 || written >= (int)sizeof(logical_block_path)) {
         log_error(logger, "Ruta demasiado larga para logical block");
@@ -783,7 +826,7 @@ int create_initial_file(storage_t* storage) {
     
     log_info(logger, "Creando hard link: %s -> %s", logical_block_path, block0_path);
     
-    // Eliminar archivo existente si existe (por si acaso)
+    // Eliminar archivo existente si existe
     unlink(logical_block_path);
     
     // Crear hard link al bloque físico 0
@@ -793,28 +836,27 @@ int create_initial_file(storage_t* storage) {
     }
 
     // 7. VERIFICAR ESTRUCTURA COMPLETA
-
     log_info(logger, "Verificando estructura creada...");
     
     struct stat st;
-    int verification_ok = 1;
+    bool verification_ok = true;
     
     // Verificar que existe el bloque físico
     if (stat(block0_path, &st) == -1) {
         log_error(logger, "Bloque físico 0 no existe: %s", block0_path);
-        verification_ok = 0;
+        verification_ok = false;
     }
     
     // Verificar que existe el metadata
     if (stat(metadata_path, &st) == -1) {
         log_error(logger, "metadata.config no existe: %s", metadata_path);
-        verification_ok = 0;
+        verification_ok = false;
     }
     
     // Verificar que existe el hard link
     if (stat(logical_block_path, &st) == -1) {
         log_error(logger, "Bloque lógico no existe: %s", logical_block_path);
-        verification_ok = 0;
+        verification_ok = false;
     }
     
     if (!verification_ok) {
@@ -838,11 +880,9 @@ int initialize_fresh_storage(storage_t* storage) {
     log_info(logger, "Inicializando storage desde cero (FRESH_START)...");
        
     // 0. CARGAR CONFIGURACIÓN DEL SUPERBLOCK EXISTENTE
-    
-    // Cargar el superblock.config existente para obtener FS_SIZE y BLOCK_SIZE
     char superblock_path[MAX_PATH_LENGTH * 2];
-
-    int written = snprintf(superblock_path, sizeof(superblock_path), "%s/superblock.config", storage->root_path);
+    int written = snprintf(superblock_path, sizeof(superblock_path), 
+                          "%s/superblock.config", storage->root_path);
     
     if (written < 0 || written >= (int)sizeof(superblock_path)) {
         log_error(logger, "Ruta demasiado larga para superblock.config");
@@ -860,23 +900,15 @@ int initialize_fresh_storage(storage_t* storage) {
     storage->fs_size = config_get_int_value(storage->superblock, "FS_SIZE");
     storage->block_size = config_get_int_value(storage->superblock, "BLOCK_SIZE");
     
-    // Verificar que los valores sean válidos
-    if (storage->fs_size == 0) {
-        log_error(logger, "Error: FS_SIZE en superblock.config no puede ser 0");
+    if (storage->fs_size == 0 || storage->block_size == 0) {
+        log_error(logger, "Error: FS_SIZE o BLOCK_SIZE inválidos");
         config_destroy(storage->superblock);
         return -1;
     }
     
-    if (storage->block_size == 0) {
-        log_error(logger, "Error: BLOCK_SIZE en superblock.config no puede ser 0");
-        config_destroy(storage->superblock);
-        return -1;
-    }
-    
-    log_info(logger, "Configuración cargada de superblock.config: FS_SIZE=%zu, BLOCK_SIZE=%zu", 
+    log_info(logger, "Configuración cargada: FS_SIZE=%zu, BLOCK_SIZE=%zu", 
              storage->fs_size, storage->block_size);
     
-    // Calcular total de bloques
     storage->total_blocks = calculate_total_blocks(storage->fs_size, storage->block_size);
     
     if (storage->total_blocks == 0) {
@@ -890,7 +922,7 @@ int initialize_fresh_storage(storage_t* storage) {
     // LIMPIAR VOLUMEN EXISTENTE (FRESH_START)
     log_info(logger, "FRESH_START: Limpiando volumen existente...");
 
-    // 1. Eliminar directorio files y todo su contenido
+    // 1. Eliminar directorio files
     char files_path[MAX_PATH_LENGTH * 2];
     snprintf(files_path, sizeof(files_path), "%s/%s", storage->root_path, FILES_DIR);
     
@@ -900,85 +932,60 @@ int initialize_fresh_storage(storage_t* storage) {
         int cmd_written = snprintf(command, sizeof(command), "rm -rf \"%s\"", files_path);
         
         if (cmd_written < 0 || cmd_written >= (int)sizeof(command)) {
-            log_error(logger, "FRESH_START: Comando demasiado largo para eliminar files");
-            // Fallback: usar función recursiva manual
+            log_error(logger, "FRESH_START: Comando demasiado largo");
             if (remove_directory_recursive(files_path) != 0) {
-                log_warning(logger, "FRESH_START: No se pudo eliminar directorio files completamente");
+                log_warning(logger, "FRESH_START: No se pudo eliminar files completamente");
             }
         } else {
             int result = system(command);
             if (result != 0) {
-                log_warning(logger, "FRESH_START: No se pudo eliminar directorio files completamente");
+                log_warning(logger, "FRESH_START: Error eliminando files");
             }
         }
     }
     
-    // 2. Eliminar directorio physical_blocks y todo su contenido
+    // 2. Eliminar directorio physical_blocks
     char physical_blocks_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(physical_blocks_path, sizeof(physical_blocks_path), "%s/%s", storage->root_path, PHYSICAL_BLOCKS_DIR);
-    
-    if (written < 0 || written >= (int)sizeof(physical_blocks_path)) {
-        log_error(logger, "FRESH_START: Path demasiado largo para physical_blocks");
-        return -1;
-    }
+    snprintf(physical_blocks_path, sizeof(physical_blocks_path), 
+            "%s/%s", storage->root_path, PHYSICAL_BLOCKS_DIR);
     
     if (access(physical_blocks_path, F_OK) == 0) {
-        log_info(logger, "FRESH_START: Eliminando directorio physical_blocks: %s", physical_blocks_path);
-        
+        log_info(logger, "FRESH_START: Eliminando physical_blocks: %s", physical_blocks_path);
         char command[MAX_PATH_LENGTH * 2 + 20];
         int cmd_written = snprintf(command, sizeof(command), "rm -rf \"%s\"", physical_blocks_path);
         
         if (cmd_written < 0 || cmd_written >= (int)sizeof(command)) {
-            log_error(logger, "FRESH_START: Comando demasiado largo para eliminar physical_blocks");
-            // Fallback: usar función recursiva manual
             if (remove_directory_recursive(physical_blocks_path) != 0) {
-                log_warning(logger, "FRESH_START: No se pudo eliminar directorio physical_blocks completamente");
+                log_warning(logger, "FRESH_START: Error eliminando physical_blocks");
             }
         } else {
-            int result = system(command);
-            if (result != 0) {
-                log_warning(logger, "FRESH_START: No se pudo eliminar directorio physical_blocks completamente");
-            }
+            system(command);
         }
     }
     
     // 3. Eliminar archivo blocks_hash_index.config
     char hash_index_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(hash_index_path, sizeof(hash_index_path), "%s/blocks_hash_index.config", storage->root_path);
-    
-    if (written < 0 || written >= (int)sizeof(hash_index_path)) {
-        log_error(logger, "FRESH_START: Path demasiado largo para blocks_hash_index.config");
-        return -1;
-    }
+    snprintf(hash_index_path, sizeof(hash_index_path), 
+            "%s/blocks_hash_index.config", storage->root_path);
     
     if (access(hash_index_path, F_OK) == 0) {
-        log_info(logger, "FRESH_START: Eliminando blocks_hash_index.config: %s", hash_index_path);
-        if (unlink(hash_index_path) == -1) {
-            log_warning(logger, "FRESH_START: No se pudo eliminar blocks_hash_index.config: %s", strerror(errno));
-        }
+        log_info(logger, "FRESH_START: Eliminando blocks_hash_index.config");
+        unlink(hash_index_path);
     }
     
     // 4. Eliminar archivo bitmap.bin
     char bitmap_path[MAX_PATH_LENGTH * 2];
-    written = snprintf(bitmap_path, sizeof(bitmap_path), "%s/bitmap.bin", storage->root_path);
-    
-    if (written < 0 || written >= (int)sizeof(bitmap_path)) {
-        log_error(logger, "FRESH_START: Path demasiado largo para bitmap.bin");
-        return -1;
-    }
+    snprintf(bitmap_path, sizeof(bitmap_path), "%s/bitmap.bin", storage->root_path);
     
     if (access(bitmap_path, F_OK) == 0) {
-        log_info(logger, "FRESH_START: Eliminando bitmap.bin: %s", bitmap_path);
-        if (unlink(bitmap_path) == -1) {
-            log_warning(logger, "FRESH_START: No se pudo eliminar bitmap.bin: %s", strerror(errno));
-        }
+        log_info(logger, "FRESH_START: Eliminando bitmap.bin");
+        unlink(bitmap_path);
     }
     
     // CREAR ESTRUCTURA NUEVA
-
     log_info(logger, "FRESH_START: Creando nueva estructura de storage...");
 
-    // Crear directorio raíz si no existe
+    // Verificar directorio raíz
     struct stat st = {0};
     if (stat(storage->root_path, &st) == -1) {
         if (mkdir(storage->root_path, 0755) == -1) {
@@ -987,24 +994,17 @@ int initialize_fresh_storage(storage_t* storage) {
         }
     }
 
-    // Verificar longitud del root_path primero
+    // Verificar longitud del root_path
     size_t root_len = strlen(storage->root_path);
-    if (root_len >= MAX_PATH_LENGTH - 50) { // Dejar margen para paths más largos
+    if (root_len >= MAX_PATH_LENGTH - 50) {
         log_error(logger, "Root path demasiado largo: %s", storage->root_path);
         return -1;
     }
     
-    // Crear estructura de directorios requerida
     char path[MAX_PATH_LENGTH*2];
     
     // 1. Crear bitmap.bin
-    written = snprintf(path, sizeof(path), "%s/bitmap.bin", storage->root_path);
-    if (written < 0 || written >= (int)sizeof(path)) {
-        log_error(logger, "Ruta demasiado larga para bitmap.bin");
-        return -1;
-    }
-
-    // Inicializar bitmap con los valores del superblock
+    snprintf(path, sizeof(path), "%s/bitmap.bin", storage->root_path);
     log_info(logger, "Creando bitmap con %zu bloques en: %s", storage->total_blocks, path);
     storage->bitmap = bitmap_create(path, storage->total_blocks);
     if (!storage->bitmap) {
@@ -1013,16 +1013,9 @@ int initialize_fresh_storage(storage_t* storage) {
         return -1;
     }
     
-    // 2. Crear blocks_hash_index.config
-written = snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->root_path);
-    if (written < 0 || written >= (int)sizeof(path)) {
-        log_error(logger, "Ruta demasiado largo para blocks_hash_index.config");
-        config_destroy(storage->superblock);
-        bitmap_destroy(storage->bitmap);
-        return -1;
-    }
+    // 2. Crear blocks_hash_index.config (archivo vacío)
+    snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->root_path);
     
-    // Crear blocks_hash_index.config vacío
     FILE* hash_file = fopen(path, "w");
     if (!hash_file) {
         log_error(logger, "Error al crear blocks_hash_index.config: %s", strerror(errno));
@@ -1032,78 +1025,62 @@ written = snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->r
     }
     fclose(hash_file);
     
-    // Inicializar blocks_hash_index en memoria
-    storage->blocks_hash_index = config_create(path);
+    // ✅ Inicializar diccionario en memoria
+    storage->blocks_hash_index = dictionary_create();
     if (!storage->blocks_hash_index) {
-        log_error(logger, "Error al crear blocks_hash_index config");
+        log_error(logger, "Error al crear blocks_hash_index dictionary");
         config_destroy(storage->superblock);
         bitmap_destroy(storage->bitmap);
         return -1;
     }
     
     // 3. Crear directorio physical_blocks
-    written = snprintf(path, sizeof(path), "%s/%s", storage->root_path, PHYSICAL_BLOCKS_DIR);
-    if (written < 0 || written >= (int)sizeof(path)) {
-        log_error(logger, "Ruta demasiado larga para physical_blocks");
-        config_destroy(storage->superblock);
-        bitmap_destroy(storage->bitmap);
-        config_destroy(storage->blocks_hash_index);
-        return -1;
-    }
-    
+    snprintf(path, sizeof(path), "%s/%s", storage->root_path, PHYSICAL_BLOCKS_DIR);
     log_info(logger, "Creando directorio physical_blocks: %s", path);
     if (mkdir(path, 0755) == -1 && errno != EEXIST) {
-        log_error(logger, "Error al crear directorio physical_blocks: %s", strerror(errno));
+        log_error(logger, "Error al crear physical_blocks: %s", strerror(errno));
         config_destroy(storage->superblock);
         bitmap_destroy(storage->bitmap);
-        config_destroy(storage->blocks_hash_index);
+        dictionary_destroy(storage->blocks_hash_index);
         return -1;
     }
     
     // 4. Crear directorio files
-    written = snprintf(path, sizeof(path), "%s/%s", storage->root_path, FILES_DIR);
-    if (written < 0 || written >= (int)sizeof(path)) {
-        log_error(logger, "Ruta demasiado larga para files");
-        config_destroy(storage->superblock);
-        bitmap_destroy(storage->bitmap);
-        config_destroy(storage->blocks_hash_index);
-        return -1;
-    }
-    
+    snprintf(path, sizeof(path), "%s/%s", storage->root_path, FILES_DIR);
     log_info(logger, "Creando directorio files: %s", path);
     if (mkdir(path, 0755) == -1 && errno != EEXIST) {
-        log_error(logger, "Error al crear directorio files: %s", strerror(errno));
+        log_error(logger, "Error al crear files: %s", strerror(errno));
         config_destroy(storage->superblock);
         bitmap_destroy(storage->bitmap);
-        config_destroy(storage->blocks_hash_index);
+        dictionary_destroy(storage->blocks_hash_index);
         return -1;
     }
     
     // 5. Crear initial_file con tag BASE
-    log_info(logger, "FRESH_START: Creando initial_file:BASE completo...");
+    log_info(logger, "FRESH_START: Creando initial_file:BASE...");
     if (create_initial_file(storage) != 0) {
         log_error(logger, "Error al crear initial_file");
         config_destroy(storage->superblock);
         bitmap_destroy(storage->bitmap);
-        config_destroy(storage->blocks_hash_index);
+        dictionary_destroy(storage->blocks_hash_index);
         return -1;
     }
     
-    log_info(logger, "FRESH_START: Storage formateado e inicializado exitosamente");
+    log_info(logger, "FRESH_START: Storage inicializado exitosamente");
     return 0;
 }
 
 int load_existing_storage(storage_t* storage) {
     log_info(logger, "Cargando storage existente...");
     
-    // Verificar que existe el directorio raíz
+    // Verificar directorio raíz
     struct stat st = {0};
     if (stat(storage->root_path, &st) == -1) {
         log_error(logger, "El directorio raíz no existe: %s", storage->root_path);
         return -1;
     }
 
-    // Verificar longitud del root_path primero
+    // Verificar longitud del root_path
     size_t root_len = strlen(storage->root_path);
     if (root_len >= MAX_PATH_LENGTH - 50) {
         log_error(logger, "Root path demasiado largo: %s", storage->root_path);
@@ -1112,13 +1089,8 @@ int load_existing_storage(storage_t* storage) {
     
     // Cargar configuración del superbloque
     char superblock_path[MAX_PATH_LENGTH];
-    int written;
-
-    written = snprintf(superblock_path, MAX_PATH_LENGTH, "%s/superblock.config", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
-        log_error(logger, "Ruta demasiado larga para superblock.config");
-        return -1;
-    }
+    safe_path_join(superblock_path, sizeof(superblock_path), 
+                   "%s/superblock.config", storage->root_path);
     
     t_config* superblock_config = config_create(superblock_path);
     if (superblock_config) {
@@ -1133,13 +1105,19 @@ int load_existing_storage(storage_t* storage) {
     
     // Cargar bitmap existente
     char bitmap_path[MAX_PATH_LENGTH];
+    safe_path_join(bitmap_path, sizeof(bitmap_path), 
+                   "%s/bitmap.bin", storage->root_path);
     
-    written = snprintf(bitmap_path, MAX_PATH_LENGTH, "%s/bitmap.bin", storage->root_path);
-    if (written < 0 || written >= MAX_PATH_LENGTH) {
-        log_error(logger, "Ruta demasiado larga para bitmap.bin");
-        return -1;
-    }
-    // storage->bitmap = bitmap_load(bitmap_path);
+    log_info(logger, "Cargando bitmap desde: %s", bitmap_path);
+    
+    // storage->bitmap = bitmap_load(bitmap_path); // Si tienes esta función
+    
+    // ✅ Cargar hash index desde archivo
+    char hash_index_path[MAX_PATH_LENGTH];
+    safe_path_join(hash_index_path, sizeof(hash_index_path), 
+                   "%s/blocks_hash_index.config", storage->root_path);
+    
+    storage->blocks_hash_index = cargar_hash_index(hash_index_path);
     
     log_info(logger, "Storage cargado exitosamente");
     return 0;
@@ -1153,9 +1131,28 @@ void storage_destroy(storage_t* storage) {
     // Destruir mutex
     pthread_mutex_destroy(&storage->mutex);
     
-    // Destruir configuración
+    // Destruir configuraciones
     if (storage->storage_config) {
         config_destroy(storage->storage_config);
+    }
+    
+    if (storage->superblock) {
+        config_destroy(storage->superblock);
+    }
+    
+    // ✅ Destruir diccionario (NO usar config_destroy)
+    if (storage->blocks_hash_index) {
+        // Liberar todos los valores (son strings duplicados)
+        void liberar_valor(char* key, void* value) {
+            free(value);
+        }
+        dictionary_iterator(storage->blocks_hash_index, liberar_valor);
+        dictionary_destroy(storage->blocks_hash_index);
+    }
+    
+    // Destruir bitmap
+    if (storage->bitmap) {
+        bitmap_destroy(storage->bitmap);
     }
     
     // Liberar estructura
@@ -1402,7 +1399,6 @@ void manejar_create_file(int socket_cliente) {
     free(filename);
     free(tag);
 }
-
 
  int reservar_bloque_libre(storage_t* storage) {
     for (int i = 0; i < storage->total_blocks; i++) {
@@ -2170,7 +2166,6 @@ void manejar_write_file(int socket_cliente) {
 }
 
 
-
 // FLUSH
 int storage_flush_file(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
@@ -2336,55 +2331,22 @@ error:
 
 // Función para buscar bloque por hash (deduplicación)
 int find_block_by_hash(storage_t* storage, const char* hash) {
-    // Buscar en todos los bloques físicos
-    for (int i = 0; i < storage->total_blocks; i++) {
-        if (bitmap_get(storage->bitmap, i)) {
-            char* block_path = get_physical_block_path(storage, i);
-            if (!block_path) continue;
-            
-            // Leer bloque y calcular hash
-            FILE* file = fopen(block_path, "rb");
-            if (!file) {
-                free(block_path);
-                continue;
-            }
-
-            // Leer el bloque completo
-            void* data = malloc(storage->block_size);
-            if (!data) {
-                fclose(file);
-                free(block_path);
-                continue;
-            }
-
-            fread(data, storage->block_size, 1, file);
-            fclose(file);
-
-            // CALCULAR HASH
-            unsigned char hash_bin[SHA256_DIGEST_LENGTH];    // buffer binario
-            if (!calculate_block_hash(data, storage->block_size, hash_bin)) {
-                free(data);
-                free(block_path);
-                continue;
-            }
-
-            // CONVERTIR HASH A HEX
-            char hash_hex[SHA256_DIGEST_LENGTH * 2 + 1];
-            for (int j = 0; j < SHA256_DIGEST_LENGTH; j++)
-                sprintf(&hash_hex[j * 2], "%02x", hash_bin[j]);
-
-            if (strcmp(hash_hex, hash) == 0) {
-                free(data);
-                free(block_path);
-                return i;   // Bloque encontrado
-            }
-
-            free(data);
-            free(block_path);
+    // Buscar en el diccionario
+    if (dictionary_has_key(storage->blocks_hash_index, (char*)hash)) {
+        char* block_name = dictionary_get(storage->blocks_hash_index, (char*)hash);
+        
+        // Extraer número del nombre "block0003" -> 3
+        int block_num = -1;
+        if (sscanf(block_name, "block%d", &block_num) == 1) {
+            log_debug(logger, "Hash encontrado en índice: %s -> %s (bloque %d)", 
+                     hash, block_name, block_num);
+            return block_num;
         }
     }
-    return -1; // No se encontró bloque con ese hash
+    
+    return -1; // No encontrado
 }
+
 
 int storage_commit_tag(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
@@ -2416,79 +2378,102 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
     
     t_config* metadata = config_create(metadata_path);
     t_list* blocks = get_file_blocks(storage, filename, tag);
+    bool hashes_modificados = false;
     
     // Por cada bloque, verificar si existe otro con el mismo contenido
     for (int i = 0; i < list_size(blocks); i++) {
         int current_block = (int)(long)list_get(blocks, i);
         
-    // Calcular hash del bloque actual
-    // Leer bloque físico
-    char* block_path = get_physical_block_path(storage, current_block);
-    FILE* f = fopen(block_path, "rb");
-    if (!f) {
+        // Leer bloque físico
+        char* block_path = get_physical_block_path(storage, current_block);
+        FILE* f = fopen(block_path, "rb");
+        if (!f) {
+            free(block_path);
+            continue;
+        }
+        
+        void* data = malloc(storage->block_size);
+        size_t bytes_read = fread(data, 1, storage->block_size, f);
+        fclose(f);
         free(block_path);
-        continue;   // o manejar error según tu diseño
-    }
-
-    void* data = malloc(storage->block_size);
-    fread(data, storage->block_size, 1, f);
-    fclose(f);
-
-    // Calcular hash binario
-    unsigned char hash_bin[SHA256_DIGEST_LENGTH];
-    if (!calculate_block_hash(data, storage->block_size, hash_bin)) {
+        
+        if (bytes_read != storage->block_size) {
+            log_warning(logger, "COMMIT: Bloque %d incompleto (%zu de %zu bytes)", 
+                       current_block, bytes_read, storage->block_size);
+            free(data);
+            continue;
+        }
+        
+        // Calcular hash MD5
+        char* current_hash = crypto_md5((unsigned char*)data, storage->block_size);
         free(data);
-        free(block_path);
-        continue;
-    }
-
-    // Convertir hash a HEX
-    char* current_hash = malloc(SHA256_DIGEST_LENGTH * 2 + 1);
-    for (int j = 0; j < SHA256_DIGEST_LENGTH; j++)
-        sprintf(&current_hash[j * 2], "%02x", hash_bin[j]);
-
-    current_hash[SHA256_DIGEST_LENGTH * 2] = '\0';
-
-    free(data);
-    free(block_path);
         
-    // Buscar si existe un bloque con el mismo hash
-    int existing_block = find_block_by_hash(storage, current_hash);
-        
-    if (existing_block != -1 && existing_block != current_block) {
-        // Encontramos un bloque duplicado, usar el existente
-        log_info(logger, "COMMIT_TAG: Bloque %d duplicado, usando %d", current_block, existing_block);
-        
-        // Verificar si el bloque actual es referenciado por otros archivos
-        bool referenced = false;
-        
-        // Liberar bloque actual si no es referenciado por otros
-        if (!referenced) {
-            free_physical_block(storage, current_block);
+        if (!current_hash) {
+            log_error(logger, "COMMIT: Error calculando hash del bloque %d", current_block);
+            continue;
         }
         
-        // Actualizar bloque lógico para que apunte al bloque existente
-        list_replace(blocks, i, (void*)(long)existing_block);
+        log_debug(logger, "COMMIT: Bloque %d -> Hash MD5: %s", current_block, current_hash);
         
-        // Actualizar hard link
-        char* physical_path = get_physical_block_path(storage, existing_block);
-        char* logical_path = get_logical_block_path(storage, filename, tag, i);
+        // Buscar bloque duplicado
+        int existing_block = find_block_by_hash(storage, current_hash);
         
-        if (physical_path && logical_path) {
-            unlink(logical_path); // Eliminar link anterior
-            link(physical_path, logical_path); // Crear nuevo link
+        if (existing_block != -1 && existing_block != current_block) {
+            log_info(logger, "COMMIT: Deduplicación - Bloque %d -> %d (hash: %s)", 
+                     current_block, existing_block, current_hash);
+        
+            // Verificar si el bloque actual es referenciado por otros archivos
+            bool referenced = false;
+            
+            // Liberar bloque actual si no es referenciado por otros
+            if (!referenced) {
+                free_physical_block(storage, current_block);
+            }
+            
+            // Actualizar bloque lógico para que apunte al bloque existente
+            list_replace(blocks, i, (void*)(long)existing_block);
+            
+            // Actualizar hard link
+            char* physical_path = get_physical_block_path(storage, existing_block);
+            char* logical_path = get_logical_block_path(storage, filename, tag, i);
+            
+            if (physical_path && logical_path) {
+                unlink(logical_path); // Eliminar link anterior
+                link(physical_path, logical_path); // Crear nuevo link
+            }
+            
+            free(physical_path);
+            free(logical_path);
+        } else {
+            // GUARDAR HASH NUEVO
+            char block_name[20];
+            snprintf(block_name, sizeof(block_name), "block%04d", current_block);
+            
+            // Verificar si ya existe
+            if (!dictionary_has_key(storage->blocks_hash_index, current_hash)) {
+                log_info(logger, "COMMIT: Registrando hash %s -> %s", 
+                         current_hash, block_name);
+                dictionary_put(storage->blocks_hash_index, current_hash, strdup(block_name));
+                hashes_modificados = true;
+            }
         }
         
-        free(physical_path);
-        free(logical_path);
-    } else {
-        // Agregar hash al índice si no existe
-        char block_name[20];
-        snprintf(block_name, sizeof(block_name), "block%04d", current_block);
-        //config_set_value(storage->blocks_hash_index, current_hash, block_name);
+        free(current_hash);
     }
-    
-    free(current_hash);
+
+    //PERSISTIR HASHES AL ARCHIVO SI HAY CAMBIOS
+    if (hashes_modificados) {
+        char hash_index_path[MAX_PATH_LENGTH * 2];
+        int written = snprintf(hash_index_path, sizeof(hash_index_path), 
+                              "%s/blocks_hash_index.config", storage->root_path);
+        
+        if (written > 0 && written < (int)sizeof(hash_index_path)) {
+            if (guardar_hash_index(storage->blocks_hash_index, hash_index_path) == 0) {
+                log_info(logger, "COMMIT: blocks_hash_index.config actualizado");
+            } else {
+                log_error(logger, "COMMIT: Error al guardar blocks_hash_index.config");
+            }
+        }
     }
     
     // Actualizar metadata con nueva lista de bloques y estado COMMITED
