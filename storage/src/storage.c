@@ -1507,6 +1507,143 @@ char* get_logical_block_path(storage_t* storage, const char* filename, const cha
     return path;
 }
 
+// Función para verificar si un tag específico referencia un bloque físico
+bool tag_references_block(storage_t* storage, const char* filename, const char* tag, int physical_block) {
+    // Verificar que el archivo/tag existe
+    char metadata_path[MAX_PATH_LENGTH];
+    safe_path_join(metadata_path, sizeof(metadata_path), 
+                   "%s/%s/%s/%s/%s", storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+    
+    if (access(metadata_path, F_OK) != 0) {
+        return false;
+    }
+    
+    t_list* blocks = get_file_blocks(storage, filename, tag);
+    if (!blocks) return false;
+    
+    bool found = false;
+    for (int i = 0; i < list_size(blocks); i++) {
+        int block_num = (int)(long)list_get(blocks, i);
+        if (block_num == physical_block) {
+            found = true;
+            break;
+        }
+    }
+    
+    list_destroy(blocks);
+    return found;
+}
+
+// Función para verificar si un bloque físico está siendo compartido
+bool is_block_shared(storage_t* storage, int physical_block) {
+    char files_path[MAX_PATH_LENGTH];
+    
+    safe_path_join(files_path, sizeof(files_path), "%s/%s", storage->root_path, FILES_DIR);
+    
+    int reference_count = 0;
+    
+    DIR* dir = opendir(files_path);
+    if (!dir) return false;
+    
+    struct dirent* entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+        
+        char file_path[MAX_PATH_LENGTH];
+        safe_path_join(file_path, sizeof(file_path), "%s/%s", files_path, entry->d_name);
+        
+        DIR* file_dir = opendir(file_path);
+        if (!file_dir) continue;
+        
+        struct dirent* tag_entry;
+        while ((tag_entry = readdir(file_dir)) != NULL) {
+            if (strcmp(tag_entry->d_name, ".") == 0 || strcmp(tag_entry->d_name, "..") == 0) continue;
+            
+            // Verificar si este tag referencia el bloque físico
+            if (tag_references_block(storage, entry->d_name, tag_entry->d_name, physical_block)) {
+                reference_count++;
+                if (reference_count > 1) {
+                    closedir(file_dir);
+                    closedir(dir);
+                    return true;
+                }
+            }
+        }
+        closedir(file_dir);
+    }
+    closedir(dir);
+    
+    return (reference_count > 1);
+}
+
+// Función para copiar contenido entre bloques físicos
+int copy_block_content(storage_t* storage, int src_block, int dest_block) {
+    char* src_path = get_physical_block_path(storage, src_block);
+    char* dest_path = get_physical_block_path(storage, dest_block);
+    
+    if (!src_path || !dest_path) {
+        if (src_path) free(src_path);
+        if (dest_path) free(dest_path);
+        return -1;
+    }
+    
+    int src_fd = open(src_path, O_RDONLY);
+    int dest_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    
+    if (src_fd == -1 || dest_fd == -1) {
+        if (src_fd != -1) close(src_fd);
+        if (dest_fd != -1) close(dest_fd);
+        free(src_path);
+        free(dest_path);
+        return -1;
+    }
+    
+    char* buffer = malloc(storage->block_size);
+    if (!buffer) {
+        close(src_fd);
+        close(dest_fd);
+        free(src_path);
+        free(dest_path);
+        return -1;
+    }
+    
+    ssize_t bytes_read = read(src_fd, buffer, storage->block_size);
+    
+    if (bytes_read > 0) {
+        write(dest_fd, buffer, bytes_read);
+    }
+    
+    free(buffer);
+    close(src_fd);
+    close(dest_fd);
+    free(src_path);
+    free(dest_path);
+    
+    return 0;
+}
+
+// Función para actualizar hard link de bloque lógico
+void update_logical_block_link(storage_t* storage, const char* filename, const char* tag, 
+                               size_t logical_index, int new_physical_block) {
+    char* old_logical_path = get_logical_block_path(storage, filename, tag, logical_index);
+    char* new_physical_path = get_physical_block_path(storage, new_physical_block);
+    
+    if (!old_logical_path || !new_physical_path) {
+        if (old_logical_path) free(old_logical_path);
+        if (new_physical_path) free(new_physical_path);
+        return;
+    }
+    
+    // Eliminar el hard link antiguo
+    unlink(old_logical_path);
+    
+    // Crear nuevo hard link al bloque físico
+    link(new_physical_path, old_logical_path);
+    
+    free(old_logical_path);
+    free(new_physical_path);
+}
+
 int storage_write_file(storage_t* storage,
                        const char* filename,
                        const char* tag,
@@ -1573,6 +1710,7 @@ int storage_write_file(storage_t* storage,
         size = file_size - offset;
     }
 
+    // Obtener bloques del archivo
     t_list* blocks = get_file_blocks(storage, filename, tag);
     if (!blocks) {
         log_error(logger, "STORAGE_WRITE_FILE: Error obteniendo bloques para %s:%s",
@@ -1591,6 +1729,8 @@ int storage_write_file(storage_t* storage,
     const uint8_t* src = (const uint8_t*)data;
     uint32_t remaining = size;
 
+    int physical_block_to_write = 0;
+
     while (remaining > 0) {
         if (logical_index >= (uint32_t)list_size(blocks)) {
             log_error(logger,
@@ -1599,53 +1739,63 @@ int storage_write_file(storage_t* storage,
             break;
         }
 
-        int physical_block = (int)(long)list_get(blocks, logical_index);
-        if (physical_block < 0) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: bloque físico inválido en índice lógico %u",
-                      logical_index);
-            break;
+        int current_physical_block = (int)(long)list_get(blocks, logical_index);
+
+        physical_block_to_write = current_physical_block;
+
+        // Verificar si el bloque físico está siendo compartido
+        bool is_shared = is_block_shared(storage, current_physical_block);
+        
+        if (is_shared) {
+            log_info(logger, "STORAGE_WRITE_FILE: Bloque %d compartido, aplicando Copy-on-Write",
+                     current_physical_block);
+            
+            // 1. Reservar nuevo bloque físico
+            int new_physical_block = reservar_bloque_libre(storage);
+            if (new_physical_block == -1) {
+                log_error(logger, "STORAGE_WRITE_FILE: No hay bloques libres para CoW");
+                break;
+            }
+            
+            // 2. Copiar contenido del bloque original al nuevo
+            if (copy_block_content(storage, current_physical_block, new_physical_block) != 0) {
+                log_error(logger, "STORAGE_WRITE_FILE: Error copiando contenido del bloque");
+                free_physical_block(storage, new_physical_block);
+                break;
+            }
+            
+            // 3. Actualizar el bloque lógico para que apunte al nuevo bloque físico
+            list_replace(blocks, logical_index, (void*)(long)new_physical_block);
+            
+            // 4. Actualizar el hard link
+            update_logical_block_link(storage, filename, tag, logical_index, new_physical_block);
+            
+            physical_block_to_write = new_physical_block;
+            
+            log_info(logger, "STORAGE_WRITE_FILE: CoW completado: %d -> %d",
+                     current_physical_block, new_physical_block);
         }
 
-        char* block_path = get_physical_block_path(storage, physical_block);
-        if (!block_path) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: Error construyendo path para bloque físico %d",
-                      physical_block);
-            break;
-        }
-
-        // Abrir bloque físico para lectura/escritura
+        // Escribir en el bloque (que ahora es exclusivo o ya era exclusivo)
+        char* block_path = get_physical_block_path(storage, physical_block_to_write);
         int fd = open(block_path, O_RDWR);
         if (fd == -1) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: Error al abrir bloque físico %d: %s",
-                      physical_block, strerror(errno));
+            log_error(logger, "STORAGE_WRITE_FILE: Error al abrir bloque físico %d",
+                      physical_block_to_write);
             free(block_path);
             break;
         }
 
-        // Cuántos bytes podemos escribir en este bloque desde offset_in_block
+        // Posicionarse y escribir
         uint32_t writable = block_size - offset_in_block;
         if (writable > remaining) writable = remaining;
 
-        // Posicionarse en el bloque físico en offset_in_block
-        off_t seek_pos = lseek(fd, (off_t)offset_in_block, SEEK_SET);
-        if (seek_pos == (off_t)-1) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: Error en lseek bloque %d: %s",
-                      physical_block, strerror(errno));
-            close(fd);
-            free(block_path);
-            break;
-        }
-
-        // Escribir
+        lseek(fd, (off_t)offset_in_block, SEEK_SET);
         ssize_t written_bytes = write(fd, src, writable);
+        
         if (written_bytes != (ssize_t)writable) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: Error en write bloque %d: %s (esperaba %u, escribió %zd)",
-                      physical_block, strerror(errno), writable, written_bytes);
+            log_error(logger, "STORAGE_WRITE_FILE: Error en write bloque %d",
+                      physical_block_to_write);
             close(fd);
             free(block_path);
             break;
@@ -1653,14 +1803,13 @@ int storage_write_file(storage_t* storage,
 
         close(fd);
         free(block_path);
-
         apply_block_access_delay(storage, 1);
 
-        // Avanzar punteros/contadores
-        remaining   -= writable;
-        src         += writable;
+        // Avanzar
+        remaining -= writable;
+        src += writable;
         logical_index++;
-        offset_in_block = 0;   // a partir del segundo bloque, se escribe desde 0
+        offset_in_block = 0;
     }
 
     list_destroy(blocks);
