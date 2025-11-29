@@ -1097,15 +1097,38 @@ int initialize_fresh_storage(storage_t* storage) {
     
     char path[MAX_PATH_LENGTH*2];
     
-    // 1. Crear bitmap.bin
-    snprintf(path, sizeof(path), "%s/bitmap.bin", storage->root_path);
-    log_info(logger, "Creando bitmap con %zu bloques en: %s", storage->total_blocks, path);
-    storage->bitmap = bitmap_create(path, storage->total_blocks);
-    if (!storage->bitmap) {
-        log_error(logger, "Error al crear bitmap");
-        config_destroy(storage->superblock);
+    // 1. Crear bitmap.bin - CORREGIR ESTA PARTE
+    snprintf(bitmap_path, sizeof(bitmap_path), "%s/bitmap.bin", storage->root_path);
+    
+    log_info(logger, "Creando bitmap con %zu bloques en: %s", storage->total_blocks, bitmap_path);
+    
+    // ✅ VERIFICAR QUE EL DIRECTORIO EXISTE
+    if (stat(storage->root_path, &st) == -1) {
+        log_error(logger, "Directorio raíz no existe: %s", storage->root_path);
         return -1;
     }
+    
+    // ✅ CREAR BITMAP CON MÁS VERIFICACIONES
+    storage->bitmap = bitmap_create(bitmap_path, storage->total_blocks);
+    if (!storage->bitmap) {
+        log_error(logger, "Error crítico: No se pudo crear bitmap");
+        return -1;
+    }
+    
+    // ✅ INICIALIZAR TODOS LOS BLOQUES COMO LIBRES (0 = libre, 1 = ocupado)
+    for (int i = 0; i < storage->total_blocks; i++) {
+        bitmap_set(storage->bitmap, i, false);
+    }
+    
+    // ✅ GUARDAR BITMAP INICIAL
+    if (!bitmap_save(storage->bitmap)) {
+        log_error(logger, "Error al guardar bitmap inicial");
+        bitmap_destroy(storage->bitmap);
+        storage->bitmap = NULL;
+        return -1;
+    }
+    
+    log_info(logger, "Bitmap inicializado exitosamente con %zu bloques", storage->total_blocks);
     
     // 2. Crear blocks_hash_index.config (archivo vacío)
     snprintf(path, sizeof(path), "%s/blocks_hash_index.config", storage->root_path);
@@ -1197,15 +1220,25 @@ int load_existing_storage(storage_t* storage) {
         return -1;
     }
     
-    // Cargar bitmap existente
+    // ✅ CARGAR BITMAP EXISTENTE
     char bitmap_path[MAX_PATH_LENGTH];
     safe_path_join(bitmap_path, sizeof(bitmap_path), 
                    "%s/bitmap.bin", storage->root_path);
     
     log_info(logger, "Cargando bitmap desde: %s", bitmap_path);
     
-    // storage->bitmap = bitmap_load(bitmap_path); // Si tienes esta función
-    
+    if (access(bitmap_path, F_OK) == 0) {
+        storage->bitmap = bitmap_create(bitmap_path, storage->total_blocks);
+        if (!storage->bitmap) {
+            log_error(logger, "Error al cargar bitmap existente");
+            return -1;
+        }
+        log_info(logger, "Bitmap cargado exitosamente con %zu bloques", storage->total_blocks);
+    } else {
+        log_error(logger, "Bitmap no encontrado: %s", bitmap_path);
+        return -1;
+    }
+
     // ✅ Cargar hash index desde archivo
     char hash_index_path[MAX_PATH_LENGTH];
     safe_path_join(hash_index_path, sizeof(hash_index_path), 
@@ -1539,16 +1572,34 @@ void manejar_create_file(int socket_cliente) {
 int reservar_bloque_libre(storage_t* storage) {
     log_info(logger, "Buscando bloque físico libre...");
     
-    for (int i = 1; i < storage->total_blocks; i++) {  // Empezar desde 1 para evitar el bloque 0 del sistema
-        if (!bitmap_get(storage->bitmap, i)) {
+    // ✅ VERIFICAR QUE EL BITMAP ESTÁ INICIALIZADO
+    if (!storage->bitmap) {
+        log_error(logger, "ERROR CRÍTICO: Bitmap no inicializado");
+        return -1;
+    }
+    
+    if (storage->total_blocks == 0) {
+        log_error(logger, "ERROR: total_blocks es 0");
+        return -1;
+    }
+    
+    // ✅ BUSCAR BLOQUE LIBRE (empezar desde 1 para evitar bloque 0 del sistema)
+    for (int i = 1; i < storage->total_blocks; i++) {
+        // ✅ VERIFICAR ESTADO ACTUAL DEL BLOQUE
+        bool ocupado = bitmap_get(storage->bitmap, i);
+        
+        if (!ocupado) {
+            log_info(logger, "Bloque libre encontrado: %d", i);
+            
+            // ✅ RESERVAR BLOQUE
             bitmap_set(storage->bitmap, i, true);
             if (!bitmap_save(storage->bitmap)) {
                 log_error(logger, "Error al guardar bitmap al reservar bloque %d", i);
-                bitmap_set(storage->bitmap, i, false);
+                bitmap_set(storage->bitmap, i, false); // Revertir
                 return -1;
             }
             
-            // Crear el archivo del bloque físico
+            // ✅ CREAR ARCHIVO DEL BLOQUE FÍSICO
             char block_path[MAX_PATH_LENGTH * 2];
             int written = snprintf(block_path, sizeof(block_path), 
                                   "%s/%s/block%04d.dat", 
@@ -1561,31 +1612,36 @@ int reservar_bloque_libre(storage_t* storage) {
                 return -1;
             }
             
-            // Crear el archivo del bloque físico
+            // ✅ CREAR Y INICIALIZAR BLOQUE CON CEROS
             int fd = open(block_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
             if (fd == -1) {
-                log_error(logger, "Error al crear archivo de bloque físico %d: %s", i, strerror(errno));
+                log_error(logger, "Error al crear archivo de bloque físico %d: %s", 
+                         i, strerror(errno));
                 bitmap_set(storage->bitmap, i, false);
                 bitmap_save(storage->bitmap);
                 return -1;
             }
             
-            // Inicializar con ceros
+            // ✅ INICIALIZAR CON CEROS
             char* zero_block = malloc(storage->block_size);
             if (zero_block) {
                 memset(zero_block, 0, storage->block_size);
-                write(fd, zero_block, storage->block_size);
+                ssize_t bytes_written = write(fd, zero_block, storage->block_size);
+                if (bytes_written != (ssize_t)storage->block_size) {
+                    log_error(logger, "Error al escribir bloque %d: %zd de %zu bytes", 
+                             i, bytes_written, storage->block_size);
+                }
                 free(zero_block);
             }
             
             close(fd);
             
-            log_info(logger, "Bloque físico %d reservado y creado exitosamente", i);
+            log_info(logger, "✅ Bloque físico %d reservado y creado exitosamente", i);
             return i;
         }
     }
     
-    log_error(logger, "No hay bloques físicos libres para reservar");
+    log_error(logger, "❌ No hay bloques físicos libres para reservar");
     return -1;
 }
 
@@ -1848,6 +1904,19 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
     
     log_info(logger, "TRUNCATE_FILE: Truncando %s:%s a tamaño %zu", filename, tag, new_size);
     
+    // ✅ VERIFICACIONES CRÍTICAS AL INICIO
+    if (!storage->bitmap) {
+        log_error(logger, "TRUNCATE_FILE: Bitmap no inicializado");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    if (storage->total_blocks == 0) {
+        log_error(logger, "TRUNCATE_FILE: total_blocks es 0");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
     // Verificar que el archivo existe
     char metadata_path[PATH_MAX];
     int written = snprintf(metadata_path, sizeof(metadata_path), "%s/%s/%s/%s/%s", 

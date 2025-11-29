@@ -208,7 +208,7 @@ void procesar_comando_query(char* comando) {
     
     int prioridad = atoi(token);
     
-    if (prioridad <= 0) {
+    if (prioridad < 0) {
         printf("Error: La prioridad debe ser un número positivo\n");
         return;
     }
