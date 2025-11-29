@@ -1163,25 +1163,66 @@ void manejar_desconexion_query_control(int socket_qc) {
     pthread_mutex_unlock(&mutex_queries);
 }
 
-void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, uint32_t size_datos, char* datos) {
+void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, const char* file_tag, uint32_t size_datos, char* datos) {
     printf("\n");
-    printf("╔═════════════════════════════════════════════════╗\n");
-    printf("║         RESULTADO READ - MASTER                 ║\n");
-    printf("╠═════════════════════════════════════════════════╣\n");
-    printf("║ Query ID:  %-36u ║\n", query_id);
-    printf("║ Worker ID: %-36d ║\n", worker_id);
-    printf("║ Tamaño:    %-36u ║\n", size_datos);
-    printf("╠═════════════════════════════════════════════════╣\n");
-    printf("║ Datos leídos:                                   ║\n");
+    printf("────────────────────────────────────────────────────────────────────────────────\n");
+    printf("                     RESULTADO READ - MASTER\n");
+    printf("────────────────────────────────────────────────────────────────────────────────\n");
+    printf("Query ID:  %u\n", query_id);
+    printf("Worker ID: %d\n", worker_id);
+    printf("File:      %s\n", file_tag);
+    printf("Tamaño:    %u bytes\n", size_datos);
+    printf("────────────────────────────────────────────────────────────────────────────────\n");
+    printf("Datos leídos:\n");
+    printf("\n");
     
-    size_t len_datos = strlen(datos);
-    if (len_datos <= 46) {
-        printf("║ '%s'%-*s║\n", datos, (int)(46 - len_datos), "");
-    } else {
-        printf("║ '%.43s...'%-*s║\n", datos, 0, "");
+    // Procesar el buffer para concatenar bloques y manejar \0 como separadores
+    char* buffer_procesado = malloc(size_datos + 1);
+    uint32_t pos_procesado = 0;
+    uint32_t pos_original = 0;
+    
+    while (pos_original < size_datos) {
+        // Buscar el próximo carácter no nulo
+        uint32_t inicio_linea = pos_original;
+        while (inicio_linea < size_datos && datos[inicio_linea] == '\0') {
+            inicio_linea++;
+        }
+        
+        if (inicio_linea >= size_datos) break;
+        
+        // Encontrar el final de esta "línea" (próximo \0 o fin del buffer)
+        uint32_t fin_linea = inicio_linea;
+        while (fin_linea < size_datos && datos[fin_linea] != '\0') {
+            fin_linea++;
+        }
+        
+        // Copiar esta línea al buffer procesado
+        uint32_t longitud_linea = fin_linea - inicio_linea;
+        if (longitud_linea > 0) {
+            // Si no es la primera línea, agregar salto de línea
+            if (pos_procesado > 0) {
+                buffer_procesado[pos_procesado++] = '\n';
+            }
+            
+            memcpy(buffer_procesado + pos_procesado, datos + inicio_linea, longitud_linea);
+            pos_procesado += longitud_linea;
+        }
+        
+        pos_original = fin_linea + 1; // Saltar el \0
     }
     
-    printf("╚═════════════════════════════════════════════════╝\n");
+    // Terminar el string
+    buffer_procesado[pos_procesado] = '\0';
+    
+    // Mostrar el resultado procesado
+    if (pos_procesado > 0) {
+        printf("%s\n", buffer_procesado);
+    } else {
+        printf("(Sin datos visibles)\n");
+    }
+    
+    free(buffer_procesado);
+    printf("────────────────────────────────────────────────────────────────────────────────\n");
     printf("\n");
 }
 
@@ -1212,22 +1253,25 @@ void procesar_resultado_read(t_worker* worker) {
     // Recibir lista de elementos
     t_list* elementos = recibir_paquete(logger, worker->socket_worker);
     
-    if (elementos == NULL || list_size(elementos) < 3) {
+    if (elementos == NULL || list_size(elementos) < 4) {  // ✅ Ahora son 4 elementos
         log_error(logger, "Error al recibir elementos de RESULTADO_READ del Worker %d", worker->worker_id);
         if (elementos) list_destroy_and_destroy_elements(elementos, free);
         return;
     }
     
-    // Parsear elementos: [query_id, size, datos]
+    // Parsear elementos: [query_id, file_tag, size, datos]
     uint32_t query_id_recibido;
     void* elem0 = list_get(elementos, 0);
     memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
     
-    uint32_t size_datos;
-    void* elem1 = list_get(elementos, 1);
-    memcpy(&size_datos, elem1, sizeof(uint32_t));
+    // ✅ RECIBIR FILE_TAG
+    char* file_tag = (char*)list_get(elementos, 1);
     
-    char* datos_leidos = (char*)list_get(elementos, 2);
+    uint32_t size_datos;
+    void* elem2 = list_get(elementos, 2);
+    memcpy(&size_datos, elem2, sizeof(uint32_t));
+    
+    char* datos_leidos = (char*)list_get(elementos, 3);
     
     // Validar datos recibidos
     if (size_datos == 0 || datos_leidos == NULL) {
@@ -1247,16 +1291,15 @@ void procesar_resultado_read(t_worker* worker) {
     memcpy(datos_copia, datos_leidos, size_datos);
     datos_copia[size_datos] = '\0';
     
-    // Mostrar resultado en consola
-    mostrar_resultado_read_consola(query_id_recibido, worker->worker_id, size_datos, datos_copia);
+    // ✅ MOSTRAR RESULTADO CON FILE_TAG
+    mostrar_resultado_read_consola(query_id_recibido, worker->worker_id, file_tag, size_datos, datos_copia);
     
-    log_info(logger, "✓ READ completado - Query %u | Worker %d | Tamaño: %u bytes", 
-             query_id_recibido, worker->worker_id, size_datos);
+    log_info(logger, "✓ READ completado - Query %u | Worker %d | File: %s | Tamaño: %u bytes", 
+             query_id_recibido, worker->worker_id, file_tag, size_datos);
     
     free(datos_copia);
     list_destroy_and_destroy_elements(elementos, free);
 }
-
 
 void procesar_end_worker(t_worker* worker) {
     log_info(logger, "═══════════════════════════════════════════════");

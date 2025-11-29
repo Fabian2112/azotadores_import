@@ -58,7 +58,6 @@
 #define LOGICAL_BLOCKS_DIR "logical_blocks"
 #define PHYSICAL_BLOCKS_DIR "physical_blocks"
 #define FILES_DIR "files"
-#define BLOCK_SIZE_BYTES 4096
 
 
 // Variables compartidas

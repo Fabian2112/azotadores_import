@@ -173,14 +173,12 @@ int conectar_storage(void) {
 }
 
 int handshake_storage_pedir_blocksize(void) {
-    //codigo para testear worker sin otros modulos
     if (IS_MOCK) {
         WORKER_BLOCK_SIZE = (uint32_t) config_get_int_value(config, "BLOCK_SIZE_MOCK");
         log_info(logger, "[MOCK] BLOCK_SIZE=%u", WORKER_BLOCK_SIZE);
         return 0;
     }
 
-    // Enviar petición GET_BLOCK_SIZE CON EL ID DEL WORKER
     log_info(logger, "Enviando GET_BLOCK_SIZE (100) al Storage con ID: %s", WORKER_ID);
 
     int cod_op = GET_BLOCK_SIZE;
@@ -189,8 +187,7 @@ int handshake_storage_pedir_blocksize(void) {
     ssize_t sent_bytes = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
     log_info(logger, "Bytes enviados: %zd", sent_bytes);
 
-    // ENVIAR ID INMEDIATAMENTE DESPUÉS DEL CÓDIGO DE OPERACIÓN
-    uint32_t tam_id = strlen(WORKER_ID) + 1; // +1 para NULL
+    uint32_t tam_id = strlen(WORKER_ID) + 1;
     uint32_t tam_id_network = htonl(tam_id);
     
     sent_bytes = send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
@@ -207,7 +204,6 @@ int handshake_storage_pedir_blocksize(void) {
 
     log_info(logger, "ID enviado al Storage: %s (%u bytes)", WORKER_ID, tam_id);
 
-    // LUEGO esperar respuesta normal del Storage
     log_info(logger, "Esperando respuesta del Storage...");
     
     int cod_respuesta;
@@ -227,7 +223,6 @@ int handshake_storage_pedir_blocksize(void) {
         return -1;
     }
 
-    // Recibir BLOCK_SIZE
     uint32_t block_size_network;
     bytes = recv(socket_storage, &block_size_network, sizeof(uint32_t), MSG_WAITALL);
     
@@ -236,8 +231,16 @@ int handshake_storage_pedir_blocksize(void) {
         return -1;
     }
     
-    WORKER_BLOCK_SIZE = ntohl(block_size_network);
-    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes", WORKER_BLOCK_SIZE);
+    uint32_t block_size_recibido = ntohl(block_size_network);
+    
+    // ✅ VERIFICACIÓN CRÍTICA: Storage responde con el tamaño que REALMENTE usa
+    log_info(logger, "BLOCK_SIZE recibido del Storage: %u bytes", block_size_recibido);
+    
+    // ✅ USAR EL TAMAÑO REAL - NO EL CONFIGURADO
+    WORKER_BLOCK_SIZE = block_size_recibido;
+    
+    log_info(logger, "✅ Handshake Storage OK. BLOCK_SIZE = %u bytes (valor REAL del Storage)", 
+             WORKER_BLOCK_SIZE);
 
     return 0;
 }
@@ -499,31 +502,31 @@ void ejecutar_query(t_query* q) {
     // Notificar inicio de query al Master
     enviar_notificacion_lectura_master(q->id);
 
+    log_info(logger, "## Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
+
     while (getline(&line, &len, file) != -1) {
         line[strcspn(line, "\n")] = '\0';
         
         // Ignorar líneas vacías y comentarios
         if (strlen(line) == 0 || line[0] == '#') continue;
         
-        // Si el PC actual es menor que el PC de reanudación, saltar
-        if (pc < q->pc) {
-            pc++;
-            continue;
+        log_info(logger, "## Query %u: PC=%u - Instrucción: %s", q->id, pc, line);
+        
+        // ✅ EJECUTAR SOLO SI ES EL PC CORRECTO O MAYOR
+        if (pc >= q->pc) {
+            // ✅ ACTUALIZAR current_pc ANTES DE EJECUTAR
+            current_pc = pc;
+            
+            // Ejecutar instrucción con control de errores
+            if (!ejecutar_instruccion(q->id, line, pc)) {
+                log_error(logger, "## Query %u: Error en instrucción, abortando ejecución", q->id);
+                query_exitosa = false;
+                break;  // ⚠️ DETENER EJECUCIÓN INMEDIATAMENTE
+            }
+            
+            log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
         }
-
-        log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
-        // ✅ ACTUALIZAR current_pc ANTES DE EJECUTAR
-        current_pc = pc;
-        
-        // Ejecutar instrucción con control de errores
-        if (!ejecutar_instruccion(q->id, line, pc)) {
-            log_error(logger, "## Query %u: Error en instrucción, abortando ejecución", q->id);
-            query_exitosa = false;
-            break;
-        }
-        
-        log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
         pc++;
     }
 
@@ -532,6 +535,7 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
+        enviar_finalizacion_exitosa_master(q->id);
     } else {
         log_error(logger, "## Query %u: Finalizada con errores.", q->id);
     }
@@ -590,16 +594,22 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    // Convertir de network byte order
     int cod_op = ntohl(cod_op_network);
-    log_info(logger, "Recibido cod_op: %d (network: %d)", cod_op, cod_op_network);
+    log_info(logger, "Storage respondió con código: %d", cod_op);
     
-    if (cod_op != OP_OK) {
-        log_error(logger, "Storage respondió con error: %d", cod_op);
+    // ✅ MANEJAR DIFERENTES RESPUESTAS DEL STORAGE
+    if (cod_op == OP_ERROR) {
+        log_error(logger, "Storage respondió con error");
         return NULL;
     }
     
-    // Luego recibir el tamaño del buffer
+    if (cod_op != OP_OK) {
+        log_error(logger, "Código OP inesperado del Storage: %d (esperaba %d)", 
+                 cod_op, OP_OK);
+        return NULL;
+    }
+    
+    // Recibir tamaño del buffer
     uint32_t size_network;
     bytes_recv = recv(socket, &size_network, sizeof(uint32_t), MSG_WAITALL);
     
@@ -608,16 +618,24 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    // Convertir de network byte order
     uint32_t size = ntohl(size_network);
-    log_info(logger, "Tamaño del buffer a recibir: %u bytes", size);
+    log_info(logger, "Tamaño de página recibida: %u bytes", size);
     
-    if (size == 0 || size > 1000000) { // Límite razonable
-        log_error(logger, "Tamaño de buffer inválido: %u", size);
+    if (size == 0) {
+        log_warning(logger, "Storage devolvió página vacía");
+        // Crear buffer vacío pero válido
+        t_buffer* buffer = malloc(sizeof(t_buffer));
+        buffer->size = 0;
+        buffer->stream = NULL;
+        return buffer;
+    }
+    
+    if (size > 1000000) {
+        log_error(logger, "Tamaño de página excesivo: %u", size);
         return NULL;
     }
     
-    // Recibir los datos
+    // Recibir datos
     t_buffer* buffer = malloc(sizeof(t_buffer));
     if (!buffer) {
         log_error(logger, "Error al allocar buffer");
@@ -634,8 +652,8 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     }
     
     bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
-    if (bytes_recv <= 0) {
-        log_error(logger, "Error al recibir datos del buffer: %zd bytes de %u", bytes_recv, size);
+    if (bytes_recv != (ssize_t)size) {
+        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);
         free(buffer->stream);
         free(buffer);
         return NULL;

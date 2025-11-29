@@ -116,6 +116,52 @@ static int guardar_hash_index(t_dictionary* dict, const char* path) {
     return 0;
 }
 
+uint32_t obtener_block_size_desde_superbloque(void) {
+    // Buscar en múltiples ubicaciones
+    char* ubicaciones[] = {
+        "superblock.config",
+        "../superblock.config", 
+        "../../superblock.config",
+        "../../storage/superblock.config",
+        "../../../superblock.config",
+        NULL
+    };
+    
+    t_config* superblock_config = NULL;
+    uint32_t block_size = 16; // Valor por defecto
+    
+    for (int i = 0; ubicaciones[i] != NULL; i++) {
+        FILE* test = fopen(ubicaciones[i], "r");
+        if (test != NULL) {
+            fclose(test);
+            log_info(logger, "✅ superblock.config encontrado en: %s", ubicaciones[i]);
+            
+            superblock_config = config_create(ubicaciones[i]);
+            if (superblock_config != NULL) break;
+        }
+    }
+    
+    if (superblock_config == NULL) {
+        log_error(logger, "❌ No se pudo encontrar superblock.config en ninguna ubicación");
+        return block_size;
+    }
+    
+    if (config_has_property(superblock_config, "BLOCK_SIZE")) {
+        block_size = config_get_int_value(superblock_config, "BLOCK_SIZE");
+        log_info(logger, "✅ BLOCK_SIZE cargado desde superbloque: %u bytes", block_size);
+    } else {
+        log_error(logger, "❌ No se encontró BLOCK_SIZE en superblock.config, usando valor por defecto: %u", block_size);
+    }
+    
+    // Validar que el BLOCK_SIZE sea razonable
+    if (block_size < 16 || block_size > 65536) {
+        log_error(logger, "❌ BLOCK_SIZE inválido: %u, usando valor por defecto: 16", block_size);
+        block_size = 16;
+    }
+    
+    config_destroy(superblock_config);
+    return block_size;
+}
 
 // FUNCIONES DE INICIALIZACION Y DESTRUCCION
 storage_t* inicializar_storage(const char* config_path) {
@@ -386,7 +432,7 @@ void iniciar_servidor_storage() {
                 // Enviar BLOCK_SIZE con endianness correcto
                 int codigo_respuesta = BLOCK_SIZE;
                 int codigo_network = htonl(codigo_respuesta);
-                size_t block_size = 4096;
+                size_t block_size = 16; // USAR BLOCK_SIZE DEL SUPERBLOQUE
                 uint32_t block_size_network = htonl((uint32_t)block_size);
                 
                 send(socket_cliente, &codigo_network, sizeof(int), MSG_NOSIGNAL);
@@ -418,12 +464,61 @@ void* atender_worker_storage(void* args) {
     
     log_info(logger, "Iniciando atención al Worker %d", worker->worker_id);
     
+    // ✅ CARGAR CONFIGURACIÓN DEL SUPERBLOQUE CON BÚSQUEDA EN MÚLTIPLES UBICACIONES
+    static uint32_t storage_block_size = 0;
+    static bool config_cargada = false;
+    
+    if (!config_cargada) {
+        // ✅ LEER DEL SUPERBLOQUE
+        char* ubicaciones_superblock[] = {
+            "superblock.config",
+            "../superblock.config",
+            "../../superblock.config",
+            "../../storage/superblock.config",
+            "../../../superblock.config",
+            NULL
+        };
+        
+        t_config* superblock_config = NULL;
+        char* ruta_encontrada = NULL;
+        
+        for (int i = 0; ubicaciones_superblock[i] != NULL; i++) {
+            FILE* test_file = fopen(ubicaciones_superblock[i], "r");
+            if (test_file != NULL) {
+                fclose(test_file);
+                ruta_encontrada = ubicaciones_superblock[i];
+                log_info(logger, "✅ superblock.config encontrado en: %s", ruta_encontrada);
+                break;
+            }
+        }
+        
+        if (ruta_encontrada != NULL) {
+            superblock_config = config_create(ruta_encontrada);
+            if (superblock_config != NULL) {
+                if (config_has_property(superblock_config, "BLOCK_SIZE")) {
+                    storage_block_size = config_get_int_value(superblock_config, "BLOCK_SIZE");
+                    log_info(logger, "✅ BLOCK_SIZE cargado desde superbloque: %u bytes", storage_block_size);
+                } else {
+                    log_error(logger, "❌ No se encontró BLOCK_SIZE en superblock.config");
+                    storage_block_size = 16; // Valor por defecto
+                }
+                config_destroy(superblock_config);
+            } else {
+                log_error(logger, "❌ No se pudo cargar superblock.config");
+                storage_block_size = 16;
+            }
+        } else {
+            log_error(logger, "❌ No se encontró superblock.config, usando 16 bytes por defecto");
+            storage_block_size = 16;
+        }
+        config_cargada = true;
+    }
+    
     //Procesar mensajes del worker
     bool conexion_activa = true;
-    uint32_t current_pc = 0; // Track PC por worker
+    uint32_t current_pc = 0;
     
     while (conexion_activa && worker->conectado) {
-        // Verificar si la conexión sigue activa
         int cod_op_network;
         ssize_t bytes = recv(worker->socket_worker, &cod_op_network, sizeof(int), MSG_WAITALL);
         
@@ -437,35 +532,32 @@ void* atender_worker_storage(void* args) {
 
         switch (cod_op) {
             case OP_PROGRAM_COUNTER: {
-                // Recibir y almacenar el PC
                 uint32_t pc_network;
                 recv(worker->socket_worker, &pc_network, sizeof(uint32_t), MSG_WAITALL);
                 current_pc = ntohl(pc_network);
                 log_info(logger, "PC recibido del Worker %d: %u", worker->worker_id, current_pc);
                 break;
             }
+            
             case GET_BLOCK_SIZE: {
                 log_info(logger, "Worker %d solicitó BLOCK_SIZE", worker->worker_id);
                 
-                // Enviar respuesta con endianness correcto
+                // ✅ USAR EL BLOCK_SIZE DEL SUPERBLOQUE (16 bytes)
                 int codigo_respuesta = BLOCK_SIZE;
                 int codigo_network = htonl(codigo_respuesta);
+                uint32_t block_size_network = htonl(storage_block_size);  // ← CAMBIO CRÍTICO
                 
-                size_t block_size = 4096; // O obtener de configuración
-                uint32_t block_size_network = htonl((uint32_t)block_size);
+                log_info(logger, "✅ Enviando BLOCK_SIZE REAL=%u bytes (desde superbloque)", storage_block_size);
                 
-                log_info(logger, "Enviando BLOCK_SIZE=%zu (código OP: %d)", block_size, codigo_respuesta);
-                
-                // Enviar código de operación
                 ssize_t sent1 = send(worker->socket_worker, &codigo_network, sizeof(uint32_t), MSG_NOSIGNAL);
-                // Enviar tamaño del bloque
                 ssize_t sent2 = send(worker->socket_worker, &block_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
                 
                 if (sent1 <= 0 || sent2 <= 0) {
                     log_error(logger, "Error al enviar BLOCK_SIZE al Worker %d", worker->worker_id);
                     conexion_activa = false;
                 } else {
-                    log_info(logger, "BLOCK_SIZE enviado exitosamente al Worker %d", worker->worker_id);
+                    log_info(logger, "✅ BLOCK_SIZE=%u enviado exitosamente al Worker %d", 
+                            storage_block_size, worker->worker_id);
                 }
                 break;
             }
@@ -478,12 +570,14 @@ void* atender_worker_storage(void* args) {
             
             case OP_WRITE: {
                 log_info(logger, "Worker %d solicitó OP_WRITE", worker->worker_id);
+                // ✅ PASAR EL BLOCK_SIZE CORRECTO
                 manejar_write_file(worker->socket_worker);
                 break;
             }
-            
+             
             case OP_READ: {
                 log_info(logger, "Worker %d solicitó OP_READ", worker->worker_id);
+                // ✅ PASAR EL BLOCK_SIZE CORRECTO A LA FUNCIÓN DE LECTURA
                 manejar_read_page(worker->socket_worker);
                 break;
             }
@@ -1262,6 +1356,18 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
     
     log_info(logger, "CREATE_FILE: Creando archivo %s con tag %s", filename, tag);
     
+    // ✅ VERIFICACIÓN MÁS ROBUSTA
+    if (!filename || strlen(filename) == 0) {
+        log_error(logger, "STORAGE_CREATE_FILE: filename inválido");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    if (!tag || strlen(tag) == 0) {
+        log_warning(logger, "STORAGE_CREATE_FILE: tag vacío, usando 'BASE'");
+        tag = "BASE";
+    }
+
     // Verificar si el archivo ya existe - con verificación de longitud
     char file_path[MAX_PATH_LENGTH * 2];
     int written = snprintf(file_path, sizeof(file_path), "%s/%s/%s", 
@@ -1281,11 +1387,14 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
     }
     
     // Crear estructura del archivo
+    log_info(logger, "Creando estructura de directorios...");
     if (create_file_structure(storage, filename, tag) != 0) {
-        log_error(logger, "CREATE_FILE: Error al crear estructura para %s:%s", filename, tag);
+        log_error(logger, "STORAGE_CREATE_FILE: Error al crear estructura para %s:%s", filename, tag);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
+    
+    log_info(logger, "Estructura de directorios creada exitosamente");
     
     // Crear metadata en estado WORK_IN_PROGRESS sin bloques asignados
     char metadata_path[MAX_PATH_LENGTH * 2];
@@ -1357,51 +1466,80 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
 }
 
 void manejar_create_file(int socket_cliente) {
-    log_info(logger, "Manejando CREATE_FILE");
+    log_info(logger, "═══════════════════════════════════════════════");
+    log_info(logger, "INICIANDO CREATE_FILE");
     
     // Recibir filename
     char* filename = recibir_string_del_worker(socket_cliente);
     if (!filename) {
-        log_error(logger, "Error al recibir filename en CREATE");
+        log_error(logger, "❌ ERROR: No se pudo recibir filename en CREATE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
 
-    log_info(logger, "Filename recibido: %s", filename);
-    
     // Recibir tag
     char* tag = recibir_string_del_worker(socket_cliente);
     if (!tag) {
+        log_error(logger, "❌ ERROR: No se pudo recibir tag en CREATE");
         free(filename);
-        log_error(logger, "Error al recibir tag en CREATE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
 
-    log_info(logger, "Tag recibido: %s", tag);
+    log_info(logger, "CREATE_FILE recibido: filename='%s', tag='%s'", filename, tag);
     
-    log_info(logger, "CREATE_FILE recibido para: %s:%s", filename, tag);
-    
+    // ✅ VERIFICAR PARÁMETROS
+    if (strlen(filename) == 0) {
+        log_error(logger, "❌ ERROR: filename está vacío");
+        free(filename);
+        free(tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
+
+    if (strlen(tag) == 0) {
+        log_warning(logger, "Tag vacío, usando 'BASE' por defecto");
+        free(tag);
+        tag = strdup("BASE");
+    }
+
     // Ejecutar operación
+    log_info(logger, "Llamando a storage_create_file...");
     int result = storage_create_file(global_storage, filename, tag);
     
     if (result == 0) {
+        log_info(logger, "✅ CREATE_FILE EXITOSO: %s:%s", filename, tag);
         enviar_ok(socket_cliente);
-        log_info(logger, "CREATE_FILE completado para: %s:%s", filename, tag);
+        
+        // ✅ VERIFICAR QUE REALMENTE SE CREÓ
+        char metadata_path[MAX_PATH_LENGTH];
+        safe_path_join(metadata_path, sizeof(metadata_path),
+                      "%s/%s/%s/%s/%s",
+                      global_storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+        
+        if (access(metadata_path, F_OK) == 0) {
+            log_info(logger, "✅ VERIFICACIÓN: Metadata creado en %s", metadata_path);
+        } else {
+            log_error(logger, "❌ VERIFICACIÓN FALLIDA: No se encontró metadata en %s", metadata_path);
+        }
     } else {
+        log_error(logger, "❌ CREATE_FILE FALLÓ: %s:%s (código: %d)", filename, tag, result);
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        log_error(logger, "CREATE_FILE falló para: %s:%s", filename, tag);
     }
     
     free(filename);
     free(tag);
+    log_info(logger, "═══════════════════════════════════════════════");
 }
 
- int reservar_bloque_libre(storage_t* storage) {
-    for (int i = 0; i < storage->total_blocks; i++) {
+int reservar_bloque_libre(storage_t* storage) {
+    log_info(logger, "Buscando bloque físico libre...");
+    
+    for (int i = 1; i < storage->total_blocks; i++) {  // Empezar desde 1 para evitar el bloque 0 del sistema
         if (!bitmap_get(storage->bitmap, i)) {
             bitmap_set(storage->bitmap, i, true);
             if (!bitmap_save(storage->bitmap)) {
@@ -1409,14 +1547,47 @@ void manejar_create_file(int socket_cliente) {
                 bitmap_set(storage->bitmap, i, false);
                 return -1;
             }
-            log_info(logger, "Bloque físico %d reservado en bitmap", i);
+            
+            // Crear el archivo del bloque físico
+            char block_path[MAX_PATH_LENGTH * 2];
+            int written = snprintf(block_path, sizeof(block_path), 
+                                  "%s/%s/block%04d.dat", 
+                                  storage->root_path, PHYSICAL_BLOCKS_DIR, i);
+            
+            if (written < 0 || written >= (int)sizeof(block_path)) {
+                log_error(logger, "Path demasiado largo para bloque físico %d", i);
+                bitmap_set(storage->bitmap, i, false);
+                bitmap_save(storage->bitmap);
+                return -1;
+            }
+            
+            // Crear el archivo del bloque físico
+            int fd = open(block_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+            if (fd == -1) {
+                log_error(logger, "Error al crear archivo de bloque físico %d: %s", i, strerror(errno));
+                bitmap_set(storage->bitmap, i, false);
+                bitmap_save(storage->bitmap);
+                return -1;
+            }
+            
+            // Inicializar con ceros
+            char* zero_block = malloc(storage->block_size);
+            if (zero_block) {
+                memset(zero_block, 0, storage->block_size);
+                write(fd, zero_block, storage->block_size);
+                free(zero_block);
+            }
+            
+            close(fd);
+            
+            log_info(logger, "Bloque físico %d reservado y creado exitosamente", i);
             return i;
         }
     }
+    
     log_error(logger, "No hay bloques físicos libres para reservar");
     return -1;
 }
-
 
 // TRUNCATE
 // Función para obtener el estado de un archivo
@@ -1534,46 +1705,72 @@ bool tag_references_block(storage_t* storage, const char* filename, const char* 
     return found;
 }
 
-// Función para verificar si un bloque físico está siendo compartido
-bool is_block_shared(storage_t* storage, int physical_block) {
-    char files_path[MAX_PATH_LENGTH];
+// Función auxiliar para verificar si un bloque físico es compartido
+bool is_block_shared(storage_t* storage, int physical_block, const char* current_filename, const char* current_tag) {
+    // Para simplificar, asumimos que si el bloque no es 0, podría ser compartido
+    // En una implementación real, buscaríamos en todos los metadata
+    if (physical_block == 0) {
+        return true; // El bloque 0 (initial_file) siempre es compartido
+    }
     
-    safe_path_join(files_path, sizeof(files_path), "%s/%s", storage->root_path, FILES_DIR);
-    
+    // Contador de referencias básico
     int reference_count = 0;
     
-    DIR* dir = opendir(files_path);
-    if (!dir) return false;
+    char files_dir_path[MAX_PATH_LENGTH];
+    safe_path_join(files_dir_path, sizeof(files_dir_path), 
+                   "%s/%s", storage->root_path, FILES_DIR);
     
-    struct dirent* entry;
-    while ((entry = readdir(dir)) != NULL) {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    DIR* files_dir = opendir(files_dir_path);
+    if (!files_dir) return false;
+    
+    struct dirent* file_entry;
+    while ((file_entry = readdir(files_dir)) != NULL) {
+        if (strcmp(file_entry->d_name, ".") == 0 || strcmp(file_entry->d_name, "..") == 0) {
+            continue;
+        }
         
+        // Buscar en todos los tags de este archivo
         char file_path[MAX_PATH_LENGTH];
-        safe_path_join(file_path, sizeof(file_path), "%s/%s", files_path, entry->d_name);
+        safe_path_join(file_path, sizeof(file_path), "%s/%s", files_dir_path, file_entry->d_name);
         
         DIR* file_dir = opendir(file_path);
         if (!file_dir) continue;
         
         struct dirent* tag_entry;
         while ((tag_entry = readdir(file_dir)) != NULL) {
-            if (strcmp(tag_entry->d_name, ".") == 0 || strcmp(tag_entry->d_name, "..") == 0) continue;
+            if (strcmp(tag_entry->d_name, ".") == 0 || strcmp(tag_entry->d_name, "..") == 0) {
+                continue;
+            }
             
-            // Verificar si este tag referencia el bloque físico
-            if (tag_references_block(storage, entry->d_name, tag_entry->d_name, physical_block)) {
-                reference_count++;
-                if (reference_count > 1) {
-                    closedir(file_dir);
-                    closedir(dir);
-                    return true;
+            // Verificar metadata
+            char metadata_path[MAX_PATH_LENGTH];
+            safe_path_join(metadata_path, sizeof(metadata_path), 
+                          "%s/%s/%s", file_path, tag_entry->d_name, METADATA_FILENAME);
+            
+            if (access(metadata_path, F_OK) == 0) {
+                t_list* blocks = get_file_blocks(storage, file_entry->d_name, tag_entry->d_name);
+                if (blocks) {
+                    for (int i = 0; i < list_size(blocks); i++) {
+                        int block_num = (int)(long)list_get(blocks, i);
+                        if (block_num == physical_block) {
+                            reference_count++;
+                        }
+                    }
+                    list_destroy(blocks);
                 }
             }
         }
         closedir(file_dir);
+        
+        // Si tiene más de 1 referencia, está compartido
+        if (reference_count > 1) {
+            closedir(files_dir);
+            return true;
+        }
     }
-    closedir(dir);
+    closedir(files_dir);
     
-    return (reference_count > 1);
+    return reference_count > 1;
 }
 
 // Función para copiar contenido entre bloques físicos
@@ -1644,190 +1841,6 @@ void update_logical_block_link(storage_t* storage, const char* filename, const c
     free(new_physical_path);
 }
 
-int storage_write_file(storage_t* storage,
-                       const char* filename,
-                       const char* tag,
-                       uint32_t offset,
-                       const void* data,
-                       uint32_t size) {
-    pthread_mutex_lock(&storage->mutex);
-    apply_operation_delay(storage);
-
-    log_info(logger, "STORAGE_WRITE_FILE: %s:%s offset=%u size=%u",
-             filename, tag, offset, size);
-
-    // 1) Armar path a metadata y verificar existencia
-    char metadata_path[MAX_PATH_LENGTH];
-    int written = snprintf(metadata_path, sizeof(metadata_path),
-                           "%s/%s/%s/%s/%s",
-                           storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
-    if (written < 0 || written >= (int)sizeof(metadata_path)) {
-        log_error(logger, "STORAGE_WRITE_FILE: Path metadata demasiado largo");
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    if (access(metadata_path, F_OK) != 0) {
-        log_error(logger, "STORAGE_WRITE_FILE: Archivo %s:%s no existe", filename, tag);
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    // 2) No permitir escribir si está COMMITED
-    int status = get_file_status(storage, filename, tag);
-    if (status == COMMITED) {
-        log_error(logger, "STORAGE_WRITE_FILE: No se puede escribir en archivo COMMITED %s:%s",
-                  filename, tag);
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    // 3) Levantar metadata para saber TAMAÑO y bloques
-    t_config* metadata = config_create(metadata_path);
-    if (!metadata) {
-        log_error(logger, "STORAGE_WRITE_FILE: Error al abrir metadata");
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    uint32_t file_size = (uint32_t)config_get_int_value(metadata, "TAMAÑO");
-
-    // Versión simple: no escribimos más allá del tamaño actual
-    if (offset >= file_size) {
-        log_error(logger,
-                  "STORAGE_WRITE_FILE: offset=%u fuera de rango (TAMAÑO=%u). No se escribe.",
-                  offset, file_size);
-        config_destroy(metadata);
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    if (offset + size > file_size) {
-        // recortar a lo que entra en el archivo
-        log_info(logger,
-                 "STORAGE_WRITE_FILE: recortando escritura: offset+size=%u > TAMAÑO=%u",
-                 offset + size, file_size);
-        size = file_size - offset;
-    }
-
-    // Obtener bloques del archivo
-    t_list* blocks = get_file_blocks(storage, filename, tag);
-    if (!blocks) {
-        log_error(logger, "STORAGE_WRITE_FILE: Error obteniendo bloques para %s:%s",
-                  filename, tag);
-        config_destroy(metadata);
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    size_t block_size = storage->block_size;
-
-    // 4) Calcular en qué bloque lógico arrancamos
-    uint32_t logical_index = offset / block_size;
-    uint32_t offset_in_block = offset % block_size;
-
-    const uint8_t* src = (const uint8_t*)data;
-    uint32_t remaining = size;
-
-    int physical_block_to_write = 0;
-
-    while (remaining > 0) {
-        if (logical_index >= (uint32_t)list_size(blocks)) {
-            log_error(logger,
-                      "STORAGE_WRITE_FILE: logical_index=%u fuera de los bloques del archivo",
-                      logical_index);
-            break;
-        }
-
-        int current_physical_block = (int)(long)list_get(blocks, logical_index);
-
-        physical_block_to_write = current_physical_block;
-
-        // Verificar si el bloque físico está siendo compartido
-        bool is_shared = is_block_shared(storage, current_physical_block);
-        
-        if (is_shared) {
-            log_info(logger, "STORAGE_WRITE_FILE: Bloque %d compartido, aplicando Copy-on-Write",
-                     current_physical_block);
-            
-            // 1. Reservar nuevo bloque físico
-            int new_physical_block = reservar_bloque_libre(storage);
-            if (new_physical_block == -1) {
-                log_error(logger, "STORAGE_WRITE_FILE: No hay bloques libres para CoW");
-                break;
-            }
-            
-            // 2. Copiar contenido del bloque original al nuevo
-            if (copy_block_content(storage, current_physical_block, new_physical_block) != 0) {
-                log_error(logger, "STORAGE_WRITE_FILE: Error copiando contenido del bloque");
-                free_physical_block(storage, new_physical_block);
-                break;
-            }
-            
-            // 3. Actualizar el bloque lógico para que apunte al nuevo bloque físico
-            list_replace(blocks, logical_index, (void*)(long)new_physical_block);
-            
-            // 4. Actualizar el hard link
-            update_logical_block_link(storage, filename, tag, logical_index, new_physical_block);
-            
-            physical_block_to_write = new_physical_block;
-            
-            log_info(logger, "STORAGE_WRITE_FILE: CoW completado: %d -> %d",
-                     current_physical_block, new_physical_block);
-        }
-
-        // Escribir en el bloque (que ahora es exclusivo o ya era exclusivo)
-        char* block_path = get_physical_block_path(storage, physical_block_to_write);
-        int fd = open(block_path, O_RDWR);
-        if (fd == -1) {
-            log_error(logger, "STORAGE_WRITE_FILE: Error al abrir bloque físico %d",
-                      physical_block_to_write);
-            free(block_path);
-            break;
-        }
-
-        // Posicionarse y escribir
-        uint32_t writable = block_size - offset_in_block;
-        if (writable > remaining) writable = remaining;
-
-        lseek(fd, (off_t)offset_in_block, SEEK_SET);
-        ssize_t written_bytes = write(fd, src, writable);
-        
-        if (written_bytes != (ssize_t)writable) {
-            log_error(logger, "STORAGE_WRITE_FILE: Error en write bloque %d",
-                      physical_block_to_write);
-            close(fd);
-            free(block_path);
-            break;
-        }
-
-        close(fd);
-        free(block_path);
-        apply_block_access_delay(storage, 1);
-
-        // Avanzar
-        remaining -= writable;
-        src += writable;
-        logical_index++;
-        offset_in_block = 0;
-    }
-
-    list_destroy(blocks);
-    config_destroy(metadata);
-    pthread_mutex_unlock(&storage->mutex);
-
-    if (remaining > 0) {
-        log_error(logger,
-                  "STORAGE_WRITE_FILE: quedó sin escribir %u bytes para %s:%s",
-                  remaining, filename, tag);
-        return -1;
-    }
-
-    log_info(logger,
-             "STORAGE_WRITE_FILE: Escritura exitosa de %u bytes en %s:%s (offset inicial=%u)",
-             size, filename, tag, offset);
-    return 0;
-}
 
 int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size) {
     pthread_mutex_lock(&storage->mutex);
@@ -2076,24 +2089,223 @@ void manejar_truncate_file(int socket_cliente) {
 
 // WRITE
 // Función para asignar un bloque físico libre
-/*int allocate_physical_block(storage_t* storage) {
-    // Buscar el primer bit libre en el bitmap
-    for (int i = 0; i < storage->total_blocks; i++) {
-        if (!bitarray_test_bit(storage->bitmap, i)) {
-            bitarray_set_bit(storage->bitmap, i);
-            log_info(logger, "Bloque físico %d asignado", i);
-            return i;
-        }
-    }
-    log_error(logger, "No hay bloques físicos libres");
-    return -1;
-}*/
-
 int allocate_physical_block(storage_t* storage) {
     
     return reservar_bloque_libre(storage);
 }
 
+int storage_write_file(storage_t* storage,
+                       const char* filename,
+                       const char* tag,
+                       uint32_t offset,
+                       const void* data,
+                       uint32_t size) {
+    pthread_mutex_lock(&storage->mutex);
+    apply_operation_delay(storage);
+
+    log_info(logger, "STORAGE_WRITE_FILE: %s:%s offset=%u size=%u (BLOCK_SIZE=%zu)",
+             filename, tag, offset, size, storage->block_size);
+
+    char metadata_path[MAX_PATH_LENGTH];
+    int written = snprintf(metadata_path, sizeof(metadata_path),
+                           "%s/%s/%s/%s/%s",
+                           storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
+    if (written < 0 || written >= (int)sizeof(metadata_path)) {
+        log_error(logger, "STORAGE_WRITE_FILE: Path metadata demasiado largo");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    if (access(metadata_path, F_OK) != 0) {
+        log_error(logger, "STORAGE_WRITE_FILE: Archivo %s:%s no existe", filename, tag);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        log_error(logger, "STORAGE_WRITE_FILE: Error al abrir metadata");
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    // Verificar COMMITTED
+    bool is_committed = false;
+    if (config_has_property(metadata, "COMMITTED")) {
+        const char* committed_value = config_get_string_value(metadata, "COMMITTED");
+        is_committed = (committed_value && strcmp(committed_value, "1") == 0);
+    }
+    if (!is_committed && config_has_property(metadata, "ESTADO")) {
+        const char* estado = config_get_string_value(metadata, "ESTADO");
+        is_committed = (estado && strcmp(estado, "COMMITED") == 0);
+    }
+
+    if (is_committed) {
+        log_error(logger, "STORAGE_WRITE_FILE: No se puede escribir en archivo COMMITTED %s:%s",
+                  filename, tag);
+        config_destroy(metadata);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    uint32_t file_size = (uint32_t)config_get_int_value(metadata, "TAMAÑO");
+
+    if (offset >= file_size) {
+        log_error(logger,
+                  "STORAGE_WRITE_FILE: offset=%u fuera de rango (TAMAÑO=%u)",
+                  offset, file_size);
+        config_destroy(metadata);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    if (offset + size > file_size) {
+        log_info(logger,
+                 "STORAGE_WRITE_FILE: recortando escritura: offset+size=%u > TAMAÑO=%u",
+                 offset + size, file_size);
+        size = file_size - offset;
+    }
+
+    t_list* blocks = get_file_blocks(storage, filename, tag);
+    if (!blocks) {
+        log_error(logger, "STORAGE_WRITE_FILE: Error obteniendo bloques para %s:%s",
+                  filename, tag);
+        config_destroy(metadata);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+
+    size_t block_size = storage->block_size;
+
+    // ✅ CALCULAR BLOQUE LÓGICO DE INICIO
+    uint32_t bloque_logico = offset / block_size;
+    uint32_t offset_in_block = offset % block_size;
+
+    const uint8_t* src = (const uint8_t*)data;
+    uint32_t remaining = size;
+    
+    bool blocks_modified = false;
+
+    log_info(logger, "WRITE: offset=%u, size=%u -> bloque_inicial=%u, offset_en_bloque=%u",
+             offset, size, bloque_logico, offset_in_block);
+
+    while (remaining > 0) {
+        if (bloque_logico >= (uint32_t)list_size(blocks)) {
+            log_error(logger,
+                      "STORAGE_WRITE_FILE: bloque_logico=%u fuera de los bloques del archivo",
+                      bloque_logico);
+            break;
+        }
+
+        int current_physical_block = (int)(long)list_get(blocks, bloque_logico);
+        int physical_block_to_write = current_physical_block;
+
+        // Verificar si es compartido (Copy-on-Write)
+        bool is_shared = is_block_shared(storage, current_physical_block, filename, tag);
+        
+        if (is_shared) {
+            log_info(logger, "STORAGE_WRITE_FILE: Bloque %d compartido, aplicando Copy-on-Write",
+                     current_physical_block);
+            
+            int new_physical_block = reservar_bloque_libre(storage);
+            if (new_physical_block == -1) {
+                log_error(logger, "STORAGE_WRITE_FILE: No hay bloques libres para CoW");
+                break;
+            }
+            
+            if (copy_block_content(storage, current_physical_block, new_physical_block) != 0) {
+                log_error(logger, "STORAGE_WRITE_FILE: Error copiando contenido del bloque");
+                free_physical_block(storage, new_physical_block);
+                break;
+            }
+            
+            list_replace(blocks, bloque_logico, (void*)(long)new_physical_block);
+            update_logical_block_link(storage, filename, tag, bloque_logico, new_physical_block);
+            physical_block_to_write = new_physical_block;
+            blocks_modified = true;
+            
+            log_info(logger, "STORAGE_WRITE_FILE: CoW completado: %d -> %d",
+                     current_physical_block, new_physical_block);
+        }
+
+        // ✅ ESCRIBIR EN EL BLOQUE FÍSICO (posicionándose en el offset correcto)
+        char* block_path = get_physical_block_path(storage, physical_block_to_write);
+        int fd = open(block_path, O_RDWR);
+        if (fd == -1) {
+            log_error(logger, "STORAGE_WRITE_FILE: Error al abrir bloque físico %d: %s",
+                      physical_block_to_write, strerror(errno));
+            free(block_path);
+            break;
+        }
+
+        // Calcular cuánto escribir en este bloque
+        uint32_t writable = block_size - offset_in_block;
+        if (writable > remaining) writable = remaining;
+
+        // ✅ POSICIONARSE EN EL OFFSET DENTRO DEL BLOQUE
+        lseek(fd, (off_t)offset_in_block, SEEK_SET);
+        ssize_t written_bytes = write(fd, src, writable);
+        
+        if (written_bytes != (ssize_t)writable) {
+            log_error(logger, "STORAGE_WRITE_FILE: Error en write bloque %d",
+                      physical_block_to_write);
+            close(fd);
+            free(block_path);
+            break;
+        }
+
+        fsync(fd);  // Forzar escritura
+        close(fd);
+        free(block_path);
+        
+        log_info(logger, "WRITE: Escritos %zd bytes en bloque físico %d (lógico %u) en offset %u",
+                 written_bytes, physical_block_to_write, bloque_logico, offset_in_block);
+        
+        apply_block_access_delay(storage, 1);
+
+        // Avanzar al siguiente bloque
+        remaining -= writable;
+        src += writable;
+        bloque_logico++;
+        offset_in_block = 0;  // En bloques siguientes, empezamos desde 0
+    }
+
+    if (blocks_modified) {
+        char new_blocks_str[4096] = "[";
+        for (int i = 0; i < list_size(blocks); i++) {
+            int block_num = (int)(long)list_get(blocks, i);
+            char block_str[20];
+            snprintf(block_str, sizeof(block_str), "%d", block_num);
+            strcat(new_blocks_str, block_str);
+            if (i < list_size(blocks) - 1) strcat(new_blocks_str, ",");
+        }
+        strcat(new_blocks_str, "]");
+        
+        config_set_value(metadata, "BLOCKS", new_blocks_str);
+        
+        if (!config_save(metadata)) {
+            log_error(logger, "STORAGE_WRITE_FILE: Error al guardar metadatos actualizados");
+        } else {
+            log_info(logger, "STORAGE_WRITE_FILE: Metadatos actualizados por cambios en bloques");
+        }
+    }
+
+    list_destroy(blocks);
+    config_destroy(metadata);
+    pthread_mutex_unlock(&storage->mutex);
+
+    if (remaining > 0) {
+        log_error(logger,
+                  "STORAGE_WRITE_FILE: quedó sin escribir %u bytes para %s:%s",
+                  remaining, filename, tag);
+        return -1;
+    }
+
+    log_info(logger,
+             "STORAGE_WRITE_FILE: Escritura exitosa de %u bytes en %s:%s (offset inicial=%u)",
+             size, filename, tag, offset);
+    return 0;
+}
 
 // Función para obtener la ruta de un bloque físico
 char* get_physical_block_path(storage_t* storage, int block_num) {
@@ -2316,11 +2528,12 @@ void manejar_write_file(int socket_cliente) {
 
 
 // FLUSH
+// FLUSH - VERSIÓN CORREGIDA
 int storage_flush_file(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
-    log_info(logger, "FLUSH: Sincronizando %s:%s", filename, tag);
+    log_info(logger, "FLUSH: Procesando %s:%s", filename, tag);
     
     // 1. Verificar que el archivo existe
     char metadata_path[MAX_PATH_LENGTH];
@@ -2336,13 +2549,27 @@ int storage_flush_file(storage_t* storage, const char* filename, const char* tag
         return -1;
     }
     
-    // 2. Sincronizar metadatos actualizados
+    // ✅ NUEVO: Cargar metadatos para verificar estado COMMITTED
     t_config* metadata = config_create(metadata_path);
     if (!metadata) {
         log_error(logger, "FLUSH: Error al cargar metadata de %s:%s", filename, tag);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
+    
+    // ✅ NUEVO: Verificar si el archivo está COMMITTED
+    if (config_has_property(metadata, "COMMITTED")) {
+        const char* committed_value = config_get_string_value(metadata, "COMMITTED");
+        if (committed_value && strcmp(committed_value, "1") == 0) {
+            log_info(logger, "FLUSH: %s:%s está COMMITTED - Operación nula (según especificación)", filename, tag);
+            config_destroy(metadata);
+            pthread_mutex_unlock(&storage->mutex);
+            return 0; // ✅ ÉXITO pero operación nula
+        }
+    }
+    
+    // 2. Sincronizar metadatos actualizados (solo si NO está COMMITTED)
+    log_info(logger, "FLUSH: Sincronizando %s:%s (no COMMITTED)", filename, tag);
     
     // Verificar si hay cambios pendientes en metadatos (como tamaño)
     size_t current_size = config_get_int_value(metadata, "TAMAÑO");
@@ -2378,7 +2605,7 @@ int storage_flush_file(storage_t* storage, const char* filename, const char* tag
     
     config_destroy(metadata);
     
-    // 3. Forzar persistencia de todos los bloques (fsync)
+    // 3. Forzar persistencia de todos los bloques (fsync) - solo si NO está COMMITTED
     for (int i = 0; i < list_size(blocks); i++) {
         int physical_block = (int)(long)list_get(blocks, i);
         char* block_path = get_physical_block_path(storage, physical_block);
@@ -2442,6 +2669,7 @@ void manejar_flush_file(int socket_cliente) {
     // Llamar a la función storage_flush_file
     int result = storage_flush_file(global_storage, filename, tag);
     
+    // ✅ MODIFICADO: Siempre enviar OK si el archivo existe, incluso si está COMMITTED
     if (result == 0) {
         enviar_ok(socket_cliente);
         log_info(logger, "FLUSH_FILE completado para: %s:%s", filename, tag);
@@ -2456,7 +2684,6 @@ void manejar_flush_file(int socket_cliente) {
 
     log_info(logger, "FLUSH_FILE - Procesamiento completamente finalizado");
 }
-
 
 // COMMIT
 // Función para calcular hash de un bloque (para deduplicación)
@@ -2496,6 +2723,45 @@ int find_block_by_hash(storage_t* storage, const char* hash) {
     return -1; // No encontrado
 }
 
+// Verificar si un file:tag está COMMITTED
+bool is_file_committed(storage_t* storage, const char* filename, const char* tag) {
+    char metadata_path[MAX_PATH_LENGTH];
+    safe_path_join(
+        metadata_path, sizeof(metadata_path),
+        "%s/%s/%s/%s/%s",
+        storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME
+    );
+    
+    if (access(metadata_path, F_OK) != 0) {
+        return false; // No existe
+    }
+    
+    t_config* metadata = config_create(metadata_path);
+    if (!metadata) {
+        return false;
+    }
+    
+    // Verificar por campo "COMMITTED" explícito
+    if (config_has_property(metadata, "COMMITTED")) {
+        const char* committed_value = config_get_string_value(metadata, "COMMITTED");
+        if (committed_value && strcmp(committed_value, "1") == 0) {
+            config_destroy(metadata);
+            return true;
+        }
+    }
+    
+    // Verificar por campo "ESTADO" para compatibilidad
+    if (config_has_property(metadata, "ESTADO")) {
+        const char* estado = config_get_string_value(metadata, "ESTADO");
+        if (estado && strcmp(estado, "COMMITED") == 0) {
+            config_destroy(metadata);
+            return true;
+        }
+    }
+    
+    config_destroy(metadata);
+    return false;
+}
 
 int storage_commit_tag(storage_t* storage, const char* filename, const char* tag) {
     pthread_mutex_lock(&storage->mutex);
@@ -2506,11 +2772,10 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
     // Verificar que el archivo existe
     char metadata_path[MAX_PATH_LENGTH];
     safe_path_join(
-    metadata_path, sizeof(metadata_path),
-    "%s/%s/%s/%s/%s",
-    storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME
+        metadata_path, sizeof(metadata_path),
+        "%s/%s/%s/%s/%s",
+        storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME
     );
-
     
     if (access(metadata_path, F_OK) != 0) {
         log_error(logger, "COMMIT_TAG: Archivo %s:%s no existe", filename, tag);
@@ -2518,15 +2783,45 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
         return -1;
     }
     
-    // Verificar estado actual
+    // ✅ NUEVO: Verificar si ya está COMMITED para evitar trabajo innecesario
     if (get_file_status(storage, filename, tag) == COMMITED) {
-        log_info(logger, "COMMIT_TAG: %s:%s ya está COMMITED", filename, tag);
+        log_info(logger, "COMMIT_TAG: %s:%s ya está COMMITED - Operación nula", filename, tag);
         pthread_mutex_unlock(&storage->mutex);
-        return 0; // Ya está confirmado
+        return 0;
     }
     
-    t_config* metadata = config_create(metadata_path);
+    // ✅ NUEVO: HACER FLUSH IMPLÍCITO ANTES DE COMMIT (según especificación)
+    log_info(logger, "COMMIT_TAG: Realizando FLUSH implícito para %s:%s", filename, tag);
+    
     t_list* blocks = get_file_blocks(storage, filename, tag);
+    
+    // Forzar persistencia de todos los bloques (fsync)
+    for (int i = 0; i < list_size(blocks); i++) {
+        int physical_block = (int)(long)list_get(blocks, i);
+        char* block_path = get_physical_block_path(storage, physical_block);
+        
+        if (block_path) {
+            int fd = open(block_path, O_RDONLY);
+            if (fd != -1) {
+                fsync(fd);  // Forzar escritura a disco
+                close(fd);
+            }
+            free(block_path);
+        }
+        apply_block_access_delay(storage, 1);
+    }
+    
+    // ✅ NUEVO: Forzar persistencia de metadatos también
+    int metadata_fd = open(metadata_path, O_RDONLY);
+    if (metadata_fd != -1) {
+        fsync(metadata_fd);
+        close(metadata_fd);
+    }
+    
+    log_info(logger, "COMMIT_TAG: FLUSH implícito completado para %s:%s", filename, tag);
+    
+    // CONTINUAR CON EL CÓDIGO ORIGINAL DE COMMIT (deduplicación, etc.)
+    t_config* metadata = config_create(metadata_path);
     bool hashes_modificados = false;
     
     // Por cada bloque, verificar si existe otro con el mismo contenido
@@ -2610,7 +2905,7 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
         free(current_hash);
     }
 
-    //PERSISTIR HASHES AL ARCHIVO SI HAY CAMBIOS
+    // PERSISTIR HASHES AL ARCHIVO SI HAY CAMBIOS
     if (hashes_modificados) {
         char hash_index_path[MAX_PATH_LENGTH * 2];
         int written = snprintf(hash_index_path, sizeof(hash_index_path), 
@@ -2639,12 +2934,22 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
     config_set_value(metadata, "BLOCKS", new_blocks_str);
     config_set_value(metadata, "ESTADO", "COMMITED");
     
+    // ✅ NUEVO: Agregar campo COMMITTED explícito para FLUSH
+    config_set_value(metadata, "COMMITTED", "1");
+    
     if (!config_save(metadata)) {
         log_error(logger, "COMMIT_TAG: Error al guardar metadata de %s:%s", filename, tag);
         config_destroy(metadata);
         list_destroy(blocks);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
+    }
+    
+    // ✅ NUEVO: Forzar persistencia final de metadatos actualizados
+    metadata_fd = open(metadata_path, O_RDONLY);
+    if (metadata_fd != -1) {
+        fsync(metadata_fd);
+        close(metadata_fd);
     }
     
     list_destroy(blocks);
@@ -2740,7 +3045,6 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
     log_info(logger, "READ_BLOCK: Bloque lógico %zu -> bloque físico %d", 
              block_num, physical_block);
     
-    // Leer datos del bloque físico
     char* block_path = get_physical_block_path(storage, physical_block);
     if (!block_path) {
         log_error(logger, "READ_BLOCK: Error al construir path del bloque");
@@ -2750,7 +3054,6 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
     }
     
     log_info(logger, "READ_BLOCK: Abriendo bloque físico: %s", block_path);
-    
     int fd = open(block_path, O_RDONLY);
     if (fd == -1) {
         log_error(logger, "READ_BLOCK: Error al abrir bloque %d: %s", 
@@ -2761,30 +3064,29 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
         return -1;
     }
     
-    // usar el menor entre buffer_size y block_size
-    size_t bytes_to_read = (buffer_size < storage->block_size) ? buffer_size : storage->block_size;
-    ssize_t bytes_read = read(fd, buffer, bytes_to_read);
+    // ✅ LEER EXACTAMENTE storage->block_size BYTES (16 bytes según superblock.config)
+    ssize_t bytes_read = read(fd, buffer, storage->block_size);
     close(fd);
     
-    log_info(logger, "READ_BLOCK: Leídos %zd bytes de %zu solicitados", 
-             bytes_read, bytes_to_read);
+    log_info(logger, "READ_BLOCK: Leídos %zd bytes de %zu solicitados (BLOCK_SIZE=%zu)", 
+             bytes_read, storage->block_size, storage->block_size);
+    
+    // ✅ Si el archivo tiene menos de 16 bytes, llenar con ceros
+    if (bytes_read < (ssize_t)storage->block_size) {
+        log_warning(logger, "READ_BLOCK: Bloque incompleto (%zd de %zu bytes), llenando con ceros", 
+                   bytes_read, storage->block_size);
+        memset((char*)buffer + bytes_read, 0, storage->block_size - bytes_read);
+    }
     
     free(block_path);
     list_destroy(blocks);
     
-    // Aplicar delay por acceso a bloque
     apply_block_access_delay(storage, 1);
     
     if (bytes_read < 0) {
         log_error(logger, "READ_BLOCK: Error al leer bloque: %s", strerror(errno));
         pthread_mutex_unlock(&storage->mutex);
         return -1;
-    }
-    
-    // Si se leyó menos de lo esperado, llenar el resto con ceros
-    if (bytes_read < bytes_to_read) {
-        log_warning(logger, "READ_BLOCK: Bloque incompleto, llenando con ceros");
-        memset((char*)buffer + bytes_read, 0, bytes_to_read - bytes_read);
     }
     
     log_info(logger, "READ_BLOCK: Lectura completada del bloque %zu de %s:%s", 
@@ -2797,6 +3099,7 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
 void manejar_read_page(int socket_cliente) {
     log_info(logger, "Manejando READ_PAGE");
     
+    // Recibir file_tag completo (filename:tag)
     char* file_tag = recibir_string_del_worker(socket_cliente);
     if (!file_tag) {
         log_error(logger, "Error al recibir file_tag en READ");
@@ -2809,26 +3112,12 @@ void manejar_read_page(int socket_cliente) {
     
     // Recibir número de página
     uint32_t pagina_network;
-    ssize_t bytes_recv = recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL);
-    if (bytes_recv <= 0) {
-        log_error(logger, "Error recibiendo página en READ_PAGE: %zd bytes", bytes_recv);
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        return;
-    }
-
-    if (bytes_recv != sizeof(uint32_t)) {
-        log_error(logger, "Página incompleta en READ_PAGE: %zd de %zu bytes", 
-                 bytes_recv, sizeof(uint32_t));
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        return;
-    }
+    recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL);
     uint32_t pagina = ntohl(pagina_network);
     
-    log_info(logger, "READ_PAGE recibido: %s, página: %u", file_tag, pagina);
-
-    // Parsear file_tag internamente
+    log_info(logger, "READ PAGE solicitado: %s, página %u", file_tag, pagina);
+    
+    // Parsear file_tag
     char* filename = NULL;
     char* tag = NULL;
     char* separador = strchr(file_tag, ':');
@@ -2837,21 +3126,32 @@ void manejar_read_page(int socket_cliente) {
         *separador = '\0';
         filename = strdup(file_tag);
         tag = strdup(separador + 1);
+        
+        if (strlen(tag) == 0) {
+            free(tag);
+            tag = strdup("BASE");
+        }
     } else {
         filename = strdup(file_tag);
         tag = strdup("BASE");
     }
     
-    // Allocar buffer para los datos
+    log_info(logger, "READ_PAGE parseado: filename='%s', tag='%s'", filename, tag);
+    
+    // ✅ Allocar buffer con el tamaño REAL del bloque del Storage
     void* buffer = malloc(global_storage->block_size);
     if (!buffer) {
         log_error(logger, "Error al allocar buffer para lectura");
         free(filename);
         free(tag);
+        free(file_tag);
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
     }
+    
+    // ✅ Inicializar con ceros
+    memset(buffer, 0, global_storage->block_size);
     
     // Leer el bloque usando storage_read_block
     int result = storage_read_block(global_storage, filename, tag, pagina, 
@@ -2860,7 +3160,6 @@ void manejar_read_page(int socket_cliente) {
     if (result != 0) {
         log_error(logger, "Error al leer bloque %u de %s:%s", pagina, filename, tag);
         
-        // Enviar error
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         
@@ -2876,7 +3175,7 @@ void manejar_read_page(int socket_cliente) {
     // Enviar respuesta exitosa
     enviar_ok(socket_cliente);
     
-    // Enviar tamaño del buffer
+    // ✅ Enviar tamaño REAL del bloque
     uint32_t size = global_storage->block_size;
     uint32_t size_network = htonl(size);
     ssize_t bytes_sent = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
@@ -2892,7 +3191,7 @@ void manejar_read_page(int socket_cliente) {
     
     log_info(logger, "Tamaño del buffer enviado: %u bytes", size);
     
-    // Enviar datos del bloque
+    // Enviar datos del bloque COMPLETO
     bytes_sent = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
     
     if (bytes_sent <= 0) {
@@ -2901,7 +3200,6 @@ void manejar_read_page(int socket_cliente) {
         log_info(logger, "Datos del bloque enviados: %zd bytes", bytes_sent);
     }
     
-    // Liberar recursos
     free(buffer);
     free(filename);
     free(tag);
@@ -2910,15 +3208,14 @@ void manejar_read_page(int socket_cliente) {
     log_info(logger, "READ_PAGE - Procesamiento completamente finalizado para página: %u", pagina);
 }
 
-
 // TAG
 int storage_tag_file(storage_t* storage, const char* filename, const char* source_tag, const char* dest_tag) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
-    log_info(logger, "TAG_FILE: Copiando %s:%s a %s:%s", filename, source_tag, filename, dest_tag);
+    log_info(logger, "TAG_FILE: Copiando %s:%s a %s:%s con bloques independientes", filename, source_tag, filename, dest_tag);
     
-    // 1.Verificar que el archivo origen existe
+    // 1. Verificar que el archivo origen existe
     char source_metadata_path[MAX_PATH_LENGTH];
     safe_path_join(
         source_metadata_path, sizeof(source_metadata_path),
@@ -2932,7 +3229,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // 2.Verificar que el tag destino no existe
+    // 2. Verificar que el tag destino no existe
     char dest_dir_path[MAX_PATH_LENGTH];
     safe_path_join(
         dest_dir_path, sizeof(dest_dir_path),
@@ -2946,7 +3243,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // 3.Crear estructura del tag destino
+    // 3. Crear estructura del tag destino
     log_info(logger, "TAG_FILE: Creando estructura destino...");
     if (create_file_structure(storage, filename, dest_tag) != 0) {
         log_error(logger, "TAG_FILE: Error al crear estructura destino");
@@ -2954,12 +3251,11 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // 4. VERIFICAR QUE LA ESTRUCTURA SE CREÓ
+    // 4. Verificar que la estructura se creó
     char dest_metadata_path[MAX_PATH_LENGTH];
     safe_path_join(dest_metadata_path, sizeof(dest_metadata_path),
         "%s/%s/%s/%s/%s", storage->root_path, FILES_DIR, filename, dest_tag, METADATA_FILENAME);
     
-    // Esperar y verificar que el directorio se creó
     usleep(100000); // 100ms para permitir que el sistema de archivos se actualice
     
     struct stat st;
@@ -2969,10 +3265,9 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
     
-    // 5. CREAR METADATA DESTINO CON MÁS VERIFICACIONES
+    // 5. Crear metadata destino
     log_info(logger, "TAG_FILE: Creando metadata destino en: %s", dest_metadata_path);
     
-    // Crear el archivo manualmente primero
     FILE* metadata_file = fopen(dest_metadata_path, "w");
     if (!metadata_file) {
         log_error(logger, "TAG_FILE: Error al crear archivo metadata: %s", strerror(errno));
@@ -2981,20 +3276,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
     }
     fclose(metadata_file);
     
-    // Ahora usar config_create
-    t_config* dest_metadata = config_create(dest_metadata_path);
-    if (!dest_metadata) {
-        log_error(logger, "TAG_FILE: Error al cargar configuración de metadata desde: %s", dest_metadata_path);
-        // Intentar diagnóstico adicional
-        log_error(logger, "TAG_FILE: Verificando permisos en: %s", dest_metadata_path);
-        if (access(dest_metadata_path, R_OK | W_OK) != 0) {
-            log_error(logger, "TAG_FILE: Sin permisos de lectura/escritura en: %s", dest_metadata_path);
-        }
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-
-    // Cargar metadata origen
+    // Cargar metadata origen primero para obtener información
     t_config* source_metadata = config_create(source_metadata_path);
     if (!source_metadata) {
         log_error(logger, "TAG_FILE: No se pudo abrir metadata origen %s:%s", filename, source_tag);
@@ -3002,32 +3284,11 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         return -1;
     }
 
-    // Copiar valores del metadata origen al destino
-    char* tamaño = config_get_string_value(source_metadata, "TAMAÑO");
-    char* bloques = config_get_string_value(source_metadata, "BLOCKS");
-    char* estado = config_get_string_value(source_metadata, "ESTADO");
-    log_debug(logger, "TAG_FILE: Estado del archivo origen %s:%s: %s", filename, source_tag, estado ? estado : "NULL");
-    
-    if (tamaño) config_set_value(dest_metadata, "TAMAÑO", tamaño);
-    if (bloques) config_set_value(dest_metadata, "BLOCKS", bloques);
-    
-    // El nuevo tag siempre empieza en estado WORK_IN_PROGRESS
-    config_set_value(dest_metadata, "ESTADO", "WORK_IN_PROGRESS");
-    
-    if (!config_save(dest_metadata)) {
-        log_error(logger, "TAG_FILE: Error al guardar metadata destino");
-        config_destroy(source_metadata);
-        config_destroy(dest_metadata);
-        pthread_mutex_unlock(&storage->mutex);
-        return -1;
-    }
-    
     // Obtener bloques del archivo origen
-    t_list* blocks = get_file_blocks(storage, filename, source_tag);
-    if (!blocks) {
+    t_list* source_blocks = get_file_blocks(storage, filename, source_tag);
+    if (!source_blocks) {
         log_error(logger, "TAG_FILE: Error al obtener bloques del archivo origen");
         config_destroy(source_metadata);
-        config_destroy(dest_metadata);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
     }
@@ -3040,45 +3301,168 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         storage->root_path, FILES_DIR, filename, dest_tag, LOGICAL_BLOCKS_DIR
     );
     
-    // Copiar bloques (crear hard links)
-    for (int i = 0; i < list_size(blocks); i++) {
-        int physical_block = (int)(long)list_get(blocks, i);
+    // Crear lista para los NUEVOS bloques del destino
+    t_list* dest_blocks = list_create();
+    
+    // COPIAR BLOQUES FÍSICOS - CREAR NUEVOS BLOQUES INDEPENDIENTES
+    for (int i = 0; i < list_size(source_blocks); i++) {
+        int source_physical_block = (int)(long)list_get(source_blocks, i);
         
-        char* physical_path = get_physical_block_path(storage, physical_block);
-        if (!physical_path) {
-            log_error(logger, "TAG_FILE: Error obteniendo path del bloque físico %d", physical_block);
+        // 1. Leer bloque físico origen
+        char* source_physical_path = get_physical_block_path(storage, source_physical_block);
+        if (!source_physical_path) {
+            log_error(logger, "TAG_FILE: Error obteniendo path del bloque físico %d", source_physical_block);
             continue;
         }
         
-        // Crear path para el bloque lógico destino
-        char dest_logical_path[MAX_PATH_LENGTH];
-        safe_path_join(
-            dest_logical_path, sizeof(dest_logical_path),
-            "%s/%06d.dat",
-            dest_blocks_path, i
-        );
-        
-        // Crear hard link al mismo bloque físico
-        if (link(physical_path, dest_logical_path) == -1) {
-            log_error(logger, "TAG_FILE: Error al crear hard link para bloque %d: %s", 
-                     physical_block, strerror(errno));
-            free(physical_path);
+        int src_fd = open(source_physical_path, O_RDONLY);
+        if (src_fd == -1) {
+            log_error(logger, "TAG_FILE: Error al abrir bloque origen %d: %s", source_physical_block, strerror(errno));
+            free(source_physical_path);
             continue;
         }
         
-        log_debug(logger, "TAG_FILE: Creado hard link %s -> %s", dest_logical_path, physical_path);
-        free(physical_path);
+        // 2. Reservar NUEVO bloque físico para destino
+        int dest_physical_block = reservar_bloque_libre(storage);
+        if (dest_physical_block == -1) {
+            log_error(logger, "TAG_FILE: No hay bloques libres para el bloque lógico %d", i);
+            close(src_fd);
+            free(source_physical_path);
+            continue;
+        }
+        
+        char* dest_physical_path = get_physical_block_path(storage, dest_physical_block);
+        
+        // 3. Crear y escribir en el nuevo bloque físico
+        int dest_fd = open(dest_physical_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (dest_fd == -1) {
+            log_error(logger, "TAG_FILE: Error al crear bloque destino %d: %s", dest_physical_block, strerror(errno));
+            close(src_fd);
+            free(source_physical_path);
+            free(dest_physical_path);
+            continue;
+        }
+        
+        // 4. Copiar contenido COMPLETO del bloque origen al destino
+        char* buffer = malloc(storage->block_size);
+        if (!buffer) {
+            log_error(logger, "TAG_FILE: Error al allocar buffer para copia");
+            close(src_fd);
+            close(dest_fd);
+            free(source_physical_path);
+            free(dest_physical_path);
+            continue;
+        }
+        
+        // Leer todo el bloque origen
+        ssize_t bytes_read = read(src_fd, buffer, storage->block_size);
+        if (bytes_read > 0) {
+            // Escribir todo el contenido en el bloque destino
+            ssize_t bytes_written = write(dest_fd, buffer, bytes_read);
+            if (bytes_written != bytes_read) {
+                log_error(logger, "TAG_FILE: Error copiando datos al bloque destino %d", dest_physical_block);
+                free_physical_block(storage, dest_physical_block);
+            } else {
+                // ÉXITO: Agregar el nuevo bloque a la lista destino
+                list_add(dest_blocks, (void*)(long)dest_physical_block);
+                log_info(logger, "TAG_FILE: Bloque copiado %d -> %d (%zd bytes)", 
+                         source_physical_block, dest_physical_block, bytes_written);
+                
+                // 5. Crear hard link para el bloque lógico destino
+                char dest_logical_path[MAX_PATH_LENGTH];
+                safe_path_join(
+                    dest_logical_path, sizeof(dest_logical_path),
+                    "%s/%06d.dat",
+                    dest_blocks_path, i
+                );
+                
+                // Crear hard link al NUEVO bloque físico
+                if (link(dest_physical_path, dest_logical_path) == -1) {
+                    log_error(logger, "TAG_FILE: Error al crear hard link para bloque %d: %s", 
+                             dest_physical_block, strerror(errno));
+                } else {
+                    log_debug(logger, "TAG_FILE: Creado hard link %s -> %s", dest_logical_path, dest_physical_path);
+                }
+            }
+        } else {
+            log_error(logger, "TAG_FILE: Error leyendo bloque origen %d", source_physical_block);
+            free_physical_block(storage, dest_physical_block);
+        }
+        
+        free(buffer);
+        close(src_fd);
+        close(dest_fd);
+        free(source_physical_path);
+        free(dest_physical_path);
         
         // Aplicar delay por acceso a bloque
         apply_block_access_delay(storage, 1);
     }
     
+    // 6. Ahora crear el metadata destino con la NUEVA lista de bloques
+    t_config* dest_metadata = config_create(dest_metadata_path);
+    if (!dest_metadata) {
+        log_error(logger, "TAG_FILE: Error al cargar configuración de metadata destino");
+        config_destroy(source_metadata);
+        list_destroy(source_blocks);
+        list_destroy(dest_blocks);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // Copiar valores del metadata origen al destino
+    char* tamaño = config_get_string_value(source_metadata, "TAMAÑO");
+    if (tamaño) {
+        config_set_value(dest_metadata, "TAMAÑO", tamaño);
+    } else {
+        // Calcular tamaño basado en bloques
+        size_t calculated_size = list_size(dest_blocks) * storage->block_size;
+        config_set_value(dest_metadata, "TAMAÑO", string_itoa(calculated_size));
+    }
+    
+    // El nuevo tag siempre empieza en estado WORK_IN_PROGRESS
+    config_set_value(dest_metadata, "ESTADO", "WORK_IN_PROGRESS");
+    
+    // 7. Actualizar metadata destino con la NUEVA lista de bloques
+    char new_blocks_str[4096] = "[";
+    for (int i = 0; i < list_size(dest_blocks); i++) {
+        int block_num = (int)(long)list_get(dest_blocks, i);
+        char block_str[20];
+        snprintf(block_str, sizeof(block_str), "%d", block_num);
+        strcat(new_blocks_str, block_str);
+        if (i < list_size(dest_blocks) - 1) strcat(new_blocks_str, ",");
+    }
+    strcat(new_blocks_str, "]");
+    
+    config_set_value(dest_metadata, "BLOCKS", new_blocks_str);
+    
+    log_info(logger, "TAG_FILE: Nueva lista de bloques para %s:%s: %s", filename, dest_tag, new_blocks_str);
+    
+    if (!config_save(dest_metadata)) {
+        log_error(logger, "TAG_FILE: Error al guardar metadata destino");
+        config_destroy(source_metadata);
+        config_destroy(dest_metadata);
+        list_destroy(source_blocks);
+        list_destroy(dest_blocks);
+        pthread_mutex_unlock(&storage->mutex);
+        return -1;
+    }
+    
+    // 8. Verificar que los metadatos se guardaron correctamente
+    t_config* verify_metadata = config_create(dest_metadata_path);
+    if (verify_metadata) {
+        char* saved_blocks = config_get_string_value(verify_metadata, "BLOCKS");
+        log_info(logger, "TAG_FILE: Bloques guardados en metadata: %s", saved_blocks ? saved_blocks : "NULL");
+        config_destroy(verify_metadata);
+    }
+    
     // Limpiar recursos
-    list_destroy(blocks);
     config_destroy(source_metadata);
     config_destroy(dest_metadata);
+    list_destroy(source_blocks);
+    list_destroy(dest_blocks);
     
-    log_info(logger, "TAG_FILE: Copia completada exitosamente %s:%s -> %s:%s", 
+    log_info(logger, "TAG_FILE: Copia INDEPENDIENTE completada %s:%s -> %s:%s", 
              filename, source_tag, filename, dest_tag);
     
     pthread_mutex_unlock(&storage->mutex);

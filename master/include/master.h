@@ -106,7 +106,7 @@ void eliminar_query(t_query* query);
 void procesar_mensaje_lectura(t_worker* worker);
 void procesar_resultado_read(t_worker* worker);
 void procesar_end_worker(t_worker* worker);
-void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, uint32_t size_datos, char* datos);
+void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, const char* file_tag, uint32_t size_datos, char* datos);
 
 t_worker* crear_worker(int socket_worker);
 void agregar_worker(t_worker* worker);

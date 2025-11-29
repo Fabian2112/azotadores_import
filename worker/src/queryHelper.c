@@ -77,17 +77,15 @@ static void enviar_string_storage(const char* str, int socket) {
 
 // Función auxiliar para enviar PC al Storage
 static void enviar_pc_a_storage(uint32_t pc, int socket) {
-    // ✅ VERIFICAR QUE EL SOCKET SEA VÁLIDO
     if (socket < 0) {
         log_warning(logger, "Socket de storage inválido, saltando envío de PC");
         return;
     }
 
-    // ✅ LOG MEJORADO
     log_info(logger, "📤 Enviando PC al Storage: %u", pc);
     
-    // Enviar código especial para PC primero
-    int cod_op_pc = htonl(OP_PROGRAM_COUNTER); // OP_PROGRAM_COUNTER debe ser 300
+    // Enviar código especial para PC
+    int cod_op_pc = htonl(OP_PROGRAM_COUNTER);
     ssize_t bytes_sent = send(socket, &cod_op_pc, sizeof(int), MSG_NOSIGNAL);
     
     if (bytes_sent <= 0) {
@@ -95,7 +93,7 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
         return;
     }
     
-    // Luego enviar el valor del PC
+    // Enviar el valor del PC
     uint32_t pc_network = htonl(pc);
     bytes_sent = send(socket, &pc_network, sizeof(uint32_t), MSG_NOSIGNAL);
     
@@ -104,9 +102,11 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
         return;
     }
     
+    // ✅ ESPERAR BREVE CONFIRMACIÓN
+    usleep(10000); // 10ms para que el Storage procese
+    
     log_info(logger, "✅ PC enviado exitosamente al Storage: %u", pc);
 }
-
 
 // FUNCIONES DE EJECUCION
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
@@ -121,11 +121,18 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
         return true;
     }
 
+    // ✅ LOG DETALLADO DE PARSING
+    log_info(logger, "## Query %u: Token principal: '%s'", id, token);
     t_query_instruccion inst = instruccion_from_string(token);
     
     char* arg1 = strtok(NULL, " ");
     char* arg2 = strtok(NULL, " ");
     char* arg3 = strtok(NULL, " ");
+
+    log_info(logger, "## Query %u: Args: '%s' '%s' '%s'", id, 
+             arg1 ? arg1 : "NULL", 
+             arg2 ? arg2 : "NULL", 
+             arg3 ? arg3 : "NULL");
     
     bool resultado = true;
     
@@ -159,9 +166,10 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             
         case QUERY_INST_READ:
             if (arg1 && arg2 && arg3) {
+                log_info(logger, "## Query %u: EJECUTANDO READ %s %s %s", id, arg1, arg2, arg3);
                 resultado = ejecutar_READ(id, arg1, arg2, arg3);
             } else {
-                log_error(logger, "## Query %u: READ requiere parámetros file:tag, dirección y size", id);
+                log_error(logger, "## Query %u: READ requiere 3 parámetros", id);
                 resultado = false;
             }
             break;
@@ -218,7 +226,6 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
     return resultado;
 }
 
-
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
     t_paquete* paquete = crear_paquete(codigo, logger);
     agregar_a_paquete(paquete, buffer, size);
@@ -227,9 +234,9 @@ void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socke
 }
 
 // Función auxiliar para enviar resultado READ al Master
-void enviar_resultado_read_a_master(uint32_t query_id, const char* datos, uint32_t size) {
-    log_info(logger, "Enviando resultado READ al Master - Query %u | Tamaño: %u bytes", 
-             query_id, size);
+void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, const char* datos, uint32_t size) {
+    log_info(logger, "Enviando resultado READ al Master - Query %u | File: %s | Tamaño: %u bytes", 
+             query_id, file_tag, size);
 
     if (socket_master == -1) {
         log_error(logger, "No hay conexión con el Master");
@@ -252,29 +259,24 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* datos, uint32
     
     // Agregar query_id (4 bytes)
     agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
-    log_debug(logger, "Query ID agregado: %u", query_id);
+    
+    // ✅ AGREGAR FILE_TAG
+    agregar_a_paquete(paquete, (void*)file_tag, strlen(file_tag) + 1);
     
     // Agregar tamaño (4 bytes)
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
-    log_debug(logger, "Tamaño agregado: %u", size);
     
     // Agregar datos (size bytes)
     agregar_a_paquete(paquete, (void*)datos, size);
-    log_debug(logger, "Datos agregados: %u bytes", size);
-    
-    // LOG DETALLADO DEL PAQUETE ANTES DE ENVIAR
-    log_info(logger, "Paquete READ preparado: cod_op=%d, buffer_size=%u, query_id=%u, data_size=%u", 
-             RESULTADO_READ, paquete->buffer->size, query_id, size);
     
     // Enviar paquete al Master
     enviar_paquete(paquete, socket_master);
     
-    log_info(logger, "Resultado READ enviado al Master - Query %u | Tamaño: %u bytes", 
-             query_id, size);
+    log_info(logger, "Resultado READ enviado al Master - Query %u | File: %s | Tamaño: %u bytes", 
+             query_id, file_tag, size);
     
     eliminar_paquete(paquete);
 }
-
 
 
 // IMPLEMENTACION DE OPERACIONES
@@ -292,12 +294,14 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     // ENVIAR PC ANTES DE LA OPERACIÓN
     enviar_pc_a_storage(current_pc, socket_storage);
 
-    // Mostrar el valor de OP_CREATE que se enviará
-    log_info(logger, "Enviando OP_CREATE (valor: %d) al Storage", OP_CREATE);
-    
     // Enviar código de operación
     int cod_op = htonl(OP_CREATE);
-    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error al enviar OP_CREATE al Storage");
+        free(filename);
+        free(tag);
+        return false;
+    }
 
     log_info(logger, "Enviando CREATE para %s:%s al Storage", filename, tag);
     
@@ -307,20 +311,21 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     // Enviar tag
     enviar_string_storage(tag, socket_storage);
 
-    // Esperar un momento para que el Storage procese
-    usleep(100000); // 100ms
-    
+    // Esperar respuesta
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
     
+    // ✅ VERIFICACIÓN ESTRICTA
     if (resultado) {
-        log_info(logger, "CREATE %s:%s exitoso", filename, tag);
+        log_info(logger, "✅ CREATE %s:%s exitoso en Storage", filename, tag);
     } else {
-        log_error(logger, "Fallo CREATE %s:%s", filename, tag);
+        log_error(logger, "❌ CREATE %s:%s falló en Storage", filename, tag);
+        // ❌ DETENER LA QUERY INMEDIATAMENTE SI EL CREATE FALLA
+        enviar_error_a_master(id, "CREATE falló - no se puede continuar la query");
     }
     
     free(filename);
     free(tag);
-    return resultado;
+    return resultado;  // ⚠️ Si esto es false, la query debería detenerse
 }
 
 
@@ -441,6 +446,171 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     return resultado;
 }
 
+static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
+    uint32_t direccion = (uint32_t)atoi(direccion_str);
+    uint32_t size_solicitado = (uint32_t)atoi(size_str);
+
+    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
+             id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
+
+    if (WORKER_BLOCK_SIZE == 0) {
+        log_error(logger, "ERROR CRÍTICO: WORKER_BLOCK_SIZE es 0");
+        enviar_error_a_master(id, "Error: tamaño de bloque no inicializado");
+        return false;
+    }
+
+    enviar_pc_a_storage(current_pc, socket_storage);
+    usleep(50000);
+
+    // ✅ CALCULAR BLOQUES CON BLOCK_SIZE=16
+    uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
+    uint32_t offset_inicial = direccion % WORKER_BLOCK_SIZE;
+    uint32_t direccion_final = direccion + size_solicitado - 1;
+    uint32_t bloque_final = direccion_final / WORKER_BLOCK_SIZE;
+    uint32_t total_bloques = bloque_final - bloque_inicial + 1;
+    
+    log_info(logger, "READ: dir=%u, size=%u -> bloques %u-%u (%u bloques), offset_inicial=%u", 
+             direccion, size_solicitado, bloque_inicial, bloque_final, total_bloques, offset_inicial);
+    
+    // Ejemplo: READ 448 256 con BLOCK_SIZE=16
+    // bloque_inicial = 448/16 = 28
+    // offset_inicial = 448%16 = 0
+    // bloque_final = (448+256-1)/16 = 703/16 = 43
+    // total_bloques = 43-28+1 = 16 bloques
+
+    char* buffer_completo = malloc(size_solicitado + 1);
+    if (!buffer_completo) {
+        log_error(logger, "Error al allocar buffer para READ");
+        enviar_error_a_master(id, "Error de memoria");
+        return false;
+    }
+    memset(buffer_completo, 0, size_solicitado + 1);
+
+    uint32_t total_bytes_leidos = 0;
+    uint32_t bytes_restantes = size_solicitado;
+
+    // ✅ LEER CADA BLOQUE REQUERIDO
+    for (uint32_t bloque_actual = bloque_inicial; 
+         bloque_actual <= bloque_final && bytes_restantes > 0; 
+         bloque_actual++) {
+        
+        uint32_t offset_en_bloque = (bloque_actual == bloque_inicial) ? offset_inicial : 0;
+        uint32_t bytes_posibles_en_bloque = WORKER_BLOCK_SIZE - offset_en_bloque;
+        uint32_t bytes_a_leer_de_bloque = (bytes_restantes < bytes_posibles_en_bloque) ? 
+                                         bytes_restantes : bytes_posibles_en_bloque;
+
+        log_info(logger, "Leyendo bloque %u: offset=%u, bytes_a_leer=%u, bytes_restantes=%u", 
+                 bloque_actual, offset_en_bloque, bytes_a_leer_de_bloque, bytes_restantes);
+
+        // Solicitar bloque al Storage
+        int cod_op = OP_READ;
+        int cod_op_network = htonl(cod_op);
+        
+        if (send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL) <= 0) {
+            log_error(logger, "Error al enviar OP_READ al Storage");
+            free(buffer_completo);
+            enviar_error_a_master(id, "Error de comunicación con Storage");
+            return false;
+        }
+
+        // Enviar file_tag
+        uint32_t tam_file_tag = strlen(file_tag) + 1;
+        uint32_t tam_file_tag_network = htonl(tam_file_tag);
+        
+        if (send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+            send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL) <= 0) {
+            log_error(logger, "Error al enviar file_tag al Storage");
+            free(buffer_completo);
+            return false;
+        }
+
+        // Enviar número de bloque (no de página, es lo mismo)
+        uint32_t bloque_network = htonl(bloque_actual);
+        if (send(socket_storage, &bloque_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+            log_error(logger, "Error al enviar número de bloque al Storage");
+            free(buffer_completo);
+            return false;
+        }
+
+        log_info(logger, "Solicitado bloque %u para %s", bloque_actual, file_tag);
+
+        // Recibir bloque del Storage
+        t_buffer* bloque_buffer = recibir_pagina_storage(logger, socket_storage);
+        
+        if (!bloque_buffer) {
+            log_error(logger, "Error al recibir bloque %u del Storage", bloque_actual);
+            free(buffer_completo);
+            enviar_error_a_master(id, "Error al leer del Storage");
+            return false;
+        }
+
+        log_info(logger, "Bloque %u recibido - %u bytes", bloque_actual, bloque_buffer->size);
+
+        // ✅ VALIDAR TAMAÑO DEL BLOQUE
+        if (bloque_buffer->size != WORKER_BLOCK_SIZE) {
+            log_warning(logger, "Tamaño de bloque incorrecto: recibido=%u, esperado=%u", 
+                       bloque_buffer->size, WORKER_BLOCK_SIZE);
+        }
+
+        // Validar offset dentro del bloque
+        if (offset_en_bloque >= bloque_buffer->size) {
+            log_error(logger, "ERROR: offset=%u >= tamaño_bloque=%u", 
+                     offset_en_bloque, bloque_buffer->size);
+            free(bloque_buffer->stream);
+            free(bloque_buffer);
+            free(buffer_completo);
+            enviar_error_a_master(id, "Error: offset fuera de rango");
+            return false;
+        }
+
+        // Calcular bytes disponibles desde el offset
+        uint32_t bytes_disponibles = bloque_buffer->size - offset_en_bloque;
+        uint32_t bytes_a_copiar = (bytes_disponibles < bytes_a_leer_de_bloque) ? 
+                                 bytes_disponibles : bytes_a_leer_de_bloque;
+
+        if (bytes_a_copiar == 0) {
+            log_warning(logger, "No hay bytes para copiar del bloque %u", bloque_actual);
+            free(bloque_buffer->stream);
+            free(bloque_buffer);
+            continue;
+        }
+
+        // Copiar datos al buffer completo
+        memcpy(buffer_completo + total_bytes_leidos, 
+               (char*)bloque_buffer->stream + offset_en_bloque, 
+               bytes_a_copiar);
+        
+        total_bytes_leidos += bytes_a_copiar;
+        bytes_restantes -= bytes_a_copiar;
+        
+        log_info(logger, "Copiados %u bytes desde bloque %u -> total_leidos=%u", 
+                 bytes_a_copiar, bloque_actual, total_bytes_leidos);
+
+        free(bloque_buffer->stream);
+        free(bloque_buffer);
+    }
+
+    if (total_bytes_leidos < size_solicitado) {
+        log_warning(logger, "READ incompleto: solicitados=%u, leídos=%u", 
+                   size_solicitado, total_bytes_leidos);
+    } else {
+        log_info(logger, "READ completado exitosamente: %u bytes leídos", total_bytes_leidos);
+    }
+
+    buffer_completo[total_bytes_leidos] = '\0';
+    
+    // Log de contenido leído
+    log_info(logger, "Datos leídos (primeros %u bytes): '%s'", 
+             (total_bytes_leidos < 64 ? total_bytes_leidos : 64), buffer_completo);
+    
+    // Enviar resultado al Master
+    enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+    
+    free(buffer_completo);
+    return true;
+}
+
+
 
 static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
@@ -522,112 +692,6 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     free(filename);
     free(tag);
     return resultado;
-}
-
-static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
-    uint32_t direccion = (uint32_t)atoi(direccion_str);
-    uint32_t size = (uint32_t)atoi(size_str);
-    uint32_t nro_pagina = direccion / WORKER_BLOCK_SIZE;
-    uint32_t offset = direccion % WORKER_BLOCK_SIZE;
-
-    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (pag=%u, offset=%u)", 
-             id, file_tag, direccion, size, nro_pagina, offset);
-
-    // ✅ ENVIAR PC ACTUALIZADO
-    if (socket_storage >= 0) {
-        enviar_pc_a_storage(current_pc, socket_storage);
-    }
-
-    // Enviar código de operación READ al Storage
-    int cod_op = OP_READ;
-    int cod_op_network = htonl(cod_op);
-    ssize_t bytes_sent = send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar OP_READ al Storage: %s", strerror(errno));
-        enviar_error_a_master(id, "Error de comunicación con Storage");
-        return false;
-    }
-    
-    log_info(logger, "OP_READ enviado al Storage (código: %d)", cod_op);
-    
-    // Enviar file_tag COMPLETO
-    uint32_t tam_file_tag = strlen(file_tag);
-    uint32_t tam_file_tag_network = htonl(tam_file_tag);
-    
-    bytes_sent = send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar tamaño de file_tag: %s", strerror(errno));
-        enviar_error_a_master(id, "Error de comunicación con Storage");
-        return false;
-    }
-    
-    bytes_sent = send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar file_tag: %s", strerror(errno));
-        enviar_error_a_master(id, "Error de comunicación con Storage");
-        return false;
-    }
-    
-    log_info(logger, "file_tag enviado al Storage: '%s' (%u bytes)", file_tag, tam_file_tag);
-    
-    // Enviar número de página
-    uint32_t pagina_network = htonl(nro_pagina);
-    bytes_sent = send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar página: %s", strerror(errno));
-        enviar_error_a_master(id, "Error de comunicación con Storage");
-        return false;
-    }
-    
-    log_info(logger, "Página enviada al Storage: %u (PC: %u)", nro_pagina, current_pc);
-
-    // ESPERAR RESPUESTA DEL STORAGE
-    log_info(logger, "Esperando respuesta del Storage...");
-
-    t_buffer* resp_buffer = recibir_pagina_storage(logger, socket_storage);
-    
-    if (!resp_buffer) {
-        log_error(logger, "ERROR: NO SE RECIBIÓ RESPUESTA STORAGE");
-        enviar_error_a_master(id, "Error al leer del Storage");
-        return false;
-    }
-
-    log_info(logger, "Página %u de %s recibida desde Storage (%u bytes, PC: %u)", 
-             nro_pagina, file_tag, resp_buffer->size, current_pc);
-
-    // Extraer datos solicitados
-    if (offset + size > BLOCK_SIZE_BYTES) {
-        log_warning(logger, "READ supera límite de página: file=%s pag=%u offset=%u size=%u -> ajustado a %u", 
-                    file_tag, nro_pagina, offset, size, BLOCK_SIZE_BYTES - offset);
-        size = BLOCK_SIZE_BYTES - offset;
-    }
-
-    char* buffer = malloc(size + 1);
-    if (!buffer) {
-        log_error(logger, "Error al allocar buffer para datos READ");
-        if (resp_buffer->stream) free(resp_buffer->stream);
-        free(resp_buffer);
-        return false;
-    }
-
-    memcpy(buffer, (char*)resp_buffer->stream + offset, size);
-    buffer[size] = '\0';
-
-    log_info(logger, "READ %s -> '%s' (pag=%u, offset=%u, size=%u, PC=%u)", 
-             file_tag, buffer, nro_pagina, offset, size, current_pc);
-
-    // ENVIAR RESULTADO AL MASTER
-    enviar_resultado_read_a_master(id, buffer, size);
-
-    free(buffer);
-    
-    // Liberar el buffer de respuesta
-    if (resp_buffer->stream) free(resp_buffer->stream);
-    free(resp_buffer);
-    
-    return true;
 }
 
 static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
