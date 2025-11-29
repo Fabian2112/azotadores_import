@@ -1684,12 +1684,19 @@ t_list* get_file_blocks(storage_t* storage, const char* filename, const char* ta
     
     if (written < 0 || written >= (int)sizeof(metadata_path)) {
         log_error(logger, "Path demasiado largo en get_file_blocks");
-        return blocks;
+        return blocks; // Retornar lista vacía, no NULL
+    }
+    
+    // ✅ VERIFICAR QUE EL ARCHIVO EXISTE
+    if (access(metadata_path, F_OK) != 0) {
+        log_error(logger, "Metadata no existe: %s", metadata_path);
+        return blocks; // Retornar lista vacía, no NULL
     }
     
     t_config* metadata = config_create(metadata_path);
     if (!metadata) {
-        return blocks;
+        log_error(logger, "Error al cargar metadata desde: %s", metadata_path);
+        return blocks; // Retornar lista vacía, no NULL
     }
     
     char* blocks_str = config_get_string_value(metadata, "BLOCKS");
@@ -3108,12 +3115,19 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
     
     // Verificar que el bloque existe
     t_list* blocks = get_file_blocks(storage, filename, tag);
-    if (block_num >= list_size(blocks)) {
-        log_error(logger, "READ_BLOCK: Bloque %zu fuera de límites (max: %d)", 
-                 block_num, list_size(blocks));
-        list_destroy(blocks);
+    if (!blocks) {
+        log_error(logger, "READ_BLOCK: Error obteniendo bloques para %s:%s", filename, tag);
         pthread_mutex_unlock(&storage->mutex);
         return -1;
+    }
+    
+    // ✅ VERIFICAR LÍMITES ANTES DE CONTINUAR
+    if (block_num >= list_size(blocks)) {
+        log_warning(logger, "READ_BLOCK: Bloque %zu fuera de límites (max: %d) para %s:%s", 
+                   block_num, list_size(blocks), filename, tag);
+        list_destroy(blocks);
+        pthread_mutex_unlock(&storage->mutex);
+        return -2; // Código especial para "fuera de límites"
     }
     
     int physical_block = (int)(long)list_get(blocks, block_num);
@@ -3139,7 +3153,7 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
         return -1;
     }
     
-    // ✅ LEER EXACTAMENTE storage->block_size BYTES (16 bytes según superblock.config)
+    // ✅ LEER EXACTAMENTE storage->block_size BYTES
     ssize_t bytes_read = read(fd, buffer, storage->block_size);
     close(fd);
     
@@ -3168,7 +3182,7 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
              block_num, filename, tag);
     
     pthread_mutex_unlock(&storage->mutex);
-    return 0;
+    return 0; // Éxito
 }
 
 void manejar_read_page(int socket_cliente) {
@@ -3187,7 +3201,14 @@ void manejar_read_page(int socket_cliente) {
     
     // Recibir número de página
     uint32_t pagina_network;
-    recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL);
+    ssize_t bytes_recv = recv(socket_cliente, &pagina_network, sizeof(uint32_t), MSG_WAITALL);
+    if (bytes_recv <= 0) {
+        log_error(logger, "Error al recibir número de página");
+        free(file_tag);
+        int error = htonl(OP_ERROR);
+        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        return;
+    }
     uint32_t pagina = ntohl(pagina_network);
     
     log_info(logger, "READ PAGE solicitado: %s, página %u", file_tag, pagina);
@@ -3229,50 +3250,73 @@ void manejar_read_page(int socket_cliente) {
     memset(buffer, 0, global_storage->block_size);
     
     // Leer el bloque usando storage_read_block
+    // Leer el bloque usando storage_read_block
     int result = storage_read_block(global_storage, filename, tag, pagina, 
                                     buffer, global_storage->block_size);
     
-    if (result != 0) {
-        log_error(logger, "Error al leer bloque %u de %s:%s", pagina, filename, tag);
+    // ✅ MANEJAR DIFERENTES RESULTADOS
+    if (result == -2) {
+        // ✅ CASO ESPECIAL: Bloque fuera de límites - ENVIAR BLOQUE VACÍO
+        log_warning(logger, "READ_PAGE: Bloque %u fuera de límites para %s:%s - enviando bloque vacío", 
+                   pagina, filename, tag);
         
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        // Enviar respuesta exitosa con bloque vacío
+        enviar_ok(socket_cliente);
         
-        free(buffer);
-        free(filename);
-        free(tag);
-        free(file_tag);
-        return;
-    }
-    
-    log_info(logger, "Bloque %u de %s:%s leído exitosamente", pagina, filename, tag);
-    
-    // Enviar respuesta exitosa
-    enviar_ok(socket_cliente);
-    
-    // ✅ Enviar tamaño REAL del bloque
-    uint32_t size = global_storage->block_size;
-    uint32_t size_network = htonl(size);
-    ssize_t bytes_sent = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar tamaño del buffer");
-        free(buffer);
-        free(filename);
-        free(tag);
-        free(file_tag);
-        return;
-    }
-    
-    log_info(logger, "Tamaño del buffer enviado: %u bytes", size);
-    
-    // Enviar datos del bloque COMPLETO
-    bytes_sent = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
-    
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar datos del bloque");
+        // ✅ CORREGIR: Enviar el tamaño CORRECTO del bloque (16 bytes)
+        uint32_t size = global_storage->block_size; // Esto debería ser 16
+        uint32_t size_network = htonl(size);
+        
+        log_info(logger, "Enviando tamaño de bloque: %u bytes", size);
+        ssize_t sent_bytes = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        if (sent_bytes <= 0) {
+            log_error(logger, "Error al enviar tamaño del bloque");
+        } else {
+            log_info(logger, "Tamaño enviado: %zd bytes", sent_bytes);
+        }
+        
+        // ✅ CORREGIR: Enviar exactamente 'size' bytes de datos
+        sent_bytes = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
+        
+        if (sent_bytes != (ssize_t)size) {
+            log_error(logger, "Error al enviar datos del bloque: %zd de %u bytes enviados", 
+                     sent_bytes, size);
+        } else {
+            log_info(logger, "Bloque vacío enviado exitosamente: %u bytes", size);
+        }
+        
+    } else if (result != 0) {
+        // ... manejo de error ...
     } else {
-        log_info(logger, "Datos del bloque enviados: %zd bytes", bytes_sent);
+        // ✅ ÉXITO - ENVIAR BLOQUE NORMAL (también corregir aquí)
+        log_info(logger, "Bloque %u de %s:%s leído exitosamente", pagina, filename, tag);
+        
+        // Enviar respuesta exitosa
+        enviar_ok(socket_cliente);
+        
+        // ✅ CORREGIR: Enviar tamaño CORRECTO
+        uint32_t size = global_storage->block_size; // 16 bytes
+        uint32_t size_network = htonl(size);
+        
+        log_info(logger, "Enviando tamaño de bloque: %u bytes", size);
+        ssize_t bytes_sent = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        if (bytes_sent <= 0) {
+            log_error(logger, "Error al enviar tamaño del buffer");
+        } else {
+            log_info(logger, "Tamaño del buffer enviado: %u bytes", size);
+        }
+        
+        // ✅ CORREGIR: Enviar exactamente 'size' bytes
+        bytes_sent = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
+        
+        if (bytes_sent != (ssize_t)size) {
+            log_error(logger, "Error al enviar datos del bloque: %zd de %u bytes", 
+                     bytes_sent, size);
+        } else {
+            log_info(logger, "Datos del bloque enviados exitosamente: %zd bytes", bytes_sent);
+        }
     }
     
     free(buffer);

@@ -18,6 +18,11 @@ typedef enum {
     QUERY_INST_END
 } t_query_instruccion;
 
+typedef enum {
+    ERROR_CRITICO,      // Detiene la query
+    ERROR_NO_CRITICO    // Continúa la ejecución
+} t_tipo_error;
+
 // Declaraciones de funciones
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc);
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket);

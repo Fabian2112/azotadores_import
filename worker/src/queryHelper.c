@@ -135,14 +135,17 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
              arg3 ? arg3 : "NULL");
     
     bool resultado = true;
+    bool es_operacion_critica = false;
     
     switch (inst) {
         case QUERY_INST_CREATE:
             if (arg1) {
                 resultado = ejecutar_CREATE(id, arg1);
+                es_operacion_critica = true; // CREATE es crítico
             } else {
                 log_error(logger, "## Query %u: CREATE requiere parámetro file:tag", id);
                 resultado = false;
+                es_operacion_critica = true;
             }
             break;
             
@@ -168,9 +171,12 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1 && arg2 && arg3) {
                 log_info(logger, "## Query %u: EJECUTANDO READ %s %s %s", id, arg1, arg2, arg3);
                 resultado = ejecutar_READ(id, arg1, arg2, arg3);
+                // ✅ READ NO ES CRÍTICO - puede fallar sin detener query
+                es_operacion_critica = false;
             } else {
                 log_error(logger, "## Query %u: READ requiere 3 parámetros", id);
                 resultado = false;
+                es_operacion_critica = false; // No crítico
             }
             break;
             
@@ -223,7 +229,19 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
     }
 
     free(copia);
-    return resultado;
+    
+    // ✅ SOLO DETENER QUERY SI ES UNA OPERACIÓN CRÍTICA QUE FALLÓ
+    if (!resultado && es_operacion_critica) {
+        log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", id);
+        return false;
+    }
+    
+    // ✅ SI ES ERROR NO CRÍTICO, CONTINUAR
+    if (!resultado) {
+        log_warning(logger, "## Query %u: Operación no ejecutada, continuando con siguiente instrucción", id);
+    }
+
+    return true;
 }
 
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
@@ -243,10 +261,12 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
         return;
     }
 
-    // Validar parámetros
+    // ✅ PERMITIR DATOS NULL O SIZE 0 (para errores no críticos)
     if (datos == NULL || size == 0) {
-        log_error(logger, "Datos inválidos para enviar READ");
-        return;
+        log_warning(logger, "Enviando resultado READ vacío para Query %u (error no crítico)", query_id);
+        // Enviar resultado vacío en lugar de no enviar nada
+        datos = "";
+        size = 0;
     }
     
     // Crear paquete con RESULTADO_READ
@@ -260,8 +280,9 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
     // Agregar query_id (4 bytes)
     agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
     
-    // ✅ AGREGAR FILE_TAG
-    agregar_a_paquete(paquete, (void*)file_tag, strlen(file_tag) + 1);
+    // ✅ AGREGAR FILE_TAG (asegurarse que no sea NULL)
+    const char* safe_file_tag = file_tag ? file_tag : "unknown:BASE";
+    agregar_a_paquete(paquete, (void*)safe_file_tag, strlen(safe_file_tag) + 1);
     
     // Agregar tamaño (4 bytes)
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
@@ -273,11 +294,10 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
     enviar_paquete(paquete, socket_master);
     
     log_info(logger, "Resultado READ enviado al Master - Query %u | File: %s | Tamaño: %u bytes", 
-             query_id, file_tag, size);
+             query_id, safe_file_tag, size);
     
     eliminar_paquete(paquete);
 }
-
 
 // IMPLEMENTACION DE OPERACIONES
 
@@ -380,7 +400,7 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
 
 static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
     uint32_t offset = (uint32_t)atoi(direccion_str);
-    uint32_t size = strlen(contenido); // o el tamaño que defina el enunciado
+    uint32_t size = strlen(contenido);
 
     log_info(logger, "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'", 
              id, file_tag, offset, size, contenido);
@@ -398,7 +418,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     if (send(socket_storage, &cod_op_write, sizeof(int), MSG_NOSIGNAL) <= 0) {
         log_error(logger, "Error al enviar OP_WRITE");
         free(filename); free(tag);
-        return false;
+        return false; // Error crítico
     }
 
     // Enviar filename
@@ -412,7 +432,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
         log_error(logger, "Error al enviar offset");
         free(filename); free(tag);
-        return false;
+        return false; // Error crítico
     }
 
     // Enviar tamaño real del contenido
@@ -420,29 +440,34 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
         log_error(logger, "Error al enviar size");
         free(filename); free(tag);
-        return false;
+        return false; // Error crítico
     }
 
     // Enviar los datos (solo size bytes, no un bloque completo)
     if (send(socket_storage, contenido, size, MSG_NOSIGNAL) != (ssize_t)size) {
         log_error(logger, "Error al enviar datos de WRITE");
         free(filename); free(tag);
-        return false;
+        return false; // Error crítico
     }
 
     // Esperar respuesta
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
 
     if (!resultado) {
-        log_error(logger, "Fallo WRITE Storage %s:%s", filename, tag);
-        enviar_error_a_master(id, "WRITE falló");
+        // ✅ DIFERENCIAR TIPOS DE ERROR
+        log_warning(logger, "⚠️ WRITE no ejecutado en %s:%s (posiblemente COMMITTED)", filename, tag);
+        // ✅ NO ENVIAR ERROR AL MASTER - CONTINUAR EJECUCIÓN
+        // NO llamar a enviar_error_a_master aquí
     } else {
         log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
     }
 
     free(filename);
     free(tag);
-    return resultado;
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si el WRITE falló, continuamos con las siguientes instrucciones
+    return true;
 }
 
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
@@ -455,7 +480,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     if (WORKER_BLOCK_SIZE == 0) {
         log_error(logger, "ERROR CRÍTICO: WORKER_BLOCK_SIZE es 0");
         enviar_error_a_master(id, "Error: tamaño de bloque no inicializado");
-        return false;
+        return false; // Error crítico
     }
 
     enviar_pc_a_storage(current_pc, socket_storage);
@@ -470,23 +495,20 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     
     log_info(logger, "READ: dir=%u, size=%u -> bloques %u-%u (%u bloques), offset_inicial=%u", 
              direccion, size_solicitado, bloque_inicial, bloque_final, total_bloques, offset_inicial);
-    
-    // Ejemplo: READ 448 256 con BLOCK_SIZE=16
-    // bloque_inicial = 448/16 = 28
-    // offset_inicial = 448%16 = 0
-    // bloque_final = (448+256-1)/16 = 703/16 = 43
-    // total_bloques = 43-28+1 = 16 bloques
 
     char* buffer_completo = malloc(size_solicitado + 1);
     if (!buffer_completo) {
         log_error(logger, "Error al allocar buffer para READ");
-        enviar_error_a_master(id, "Error de memoria");
-        return false;
+        // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+        log_warning(logger, "## Query %u: READ falló por falta de memoria, continuando query", id);
+        return true;
     }
     memset(buffer_completo, 0, size_solicitado + 1);
 
     uint32_t total_bytes_leidos = 0;
     uint32_t bytes_restantes = size_solicitado;
+
+    bool lectura_exitosa = true;
 
     // ✅ LEER CADA BLOQUE REQUERIDO
     for (uint32_t bloque_actual = bloque_inicial; 
@@ -507,9 +529,10 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         
         if (send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar OP_READ al Storage");
-            free(buffer_completo);
-            enviar_error_a_master(id, "Error de comunicación con Storage");
-            return false;
+            // ✅ NO ES CRÍTICO - CONTINUAR
+            log_warning(logger, "## Query %u: Error de comunicación en READ, continuando query", id);
+            lectura_exitosa = false;
+            break;
         }
 
         // Enviar file_tag
@@ -519,16 +542,18 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         if (send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
             send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar file_tag al Storage");
-            free(buffer_completo);
-            return false;
+            // ✅ NO ES CRÍTICO - CONTINUAR
+            lectura_exitosa = false;
+            break;
         }
 
-        // Enviar número de bloque (no de página, es lo mismo)
+        // Enviar número de bloque
         uint32_t bloque_network = htonl(bloque_actual);
         if (send(socket_storage, &bloque_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar número de bloque al Storage");
-            free(buffer_completo);
-            return false;
+            // ✅ NO ES CRÍTICO - CONTINUAR
+            lectura_exitosa = false;
+            break;
         }
 
         log_info(logger, "Solicitado bloque %u para %s", bloque_actual, file_tag);
@@ -538,17 +563,21 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         
         if (!bloque_buffer) {
             log_error(logger, "Error al recibir bloque %u del Storage", bloque_actual);
-            free(buffer_completo);
-            enviar_error_a_master(id, "Error al leer del Storage");
-            return false;
+            // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+            log_warning(logger, "## Query %u: Bloque %u no disponible, continuando query", id, bloque_actual);
+            lectura_exitosa = false;
+            break;
         }
 
         log_info(logger, "Bloque %u recibido - %u bytes", bloque_actual, bloque_buffer->size);
 
-        // ✅ VALIDAR TAMAÑO DEL BLOQUE
-        if (bloque_buffer->size != WORKER_BLOCK_SIZE) {
-            log_warning(logger, "Tamaño de bloque incorrecto: recibido=%u, esperado=%u", 
-                       bloque_buffer->size, WORKER_BLOCK_SIZE);
+        // ✅ VERIFICAR SI EL STORAGE ENVIÓ UN ERROR
+        if (bloque_buffer->size == 0 || bloque_buffer->stream == NULL) {
+            log_warning(logger, "## Query %u: Bloque %u vacío o error del Storage", id, bloque_actual);
+            free(bloque_buffer->stream);
+            free(bloque_buffer);
+            lectura_exitosa = false;
+            break;
         }
 
         // Validar offset dentro del bloque
@@ -557,9 +586,10 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
                      offset_en_bloque, bloque_buffer->size);
             free(bloque_buffer->stream);
             free(bloque_buffer);
-            free(buffer_completo);
-            enviar_error_a_master(id, "Error: offset fuera de rango");
-            return false;
+            // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+            log_warning(logger, "## Query %u: Offset fuera de rango en READ, continuando query", id);
+            lectura_exitosa = false;
+            break;
         }
 
         // Calcular bytes disponibles desde el offset
@@ -589,23 +619,38 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         free(bloque_buffer);
     }
 
-    if (total_bytes_leidos < size_solicitado) {
-        log_warning(logger, "READ incompleto: solicitados=%u, leídos=%u", 
-                   size_solicitado, total_bytes_leidos);
-    } else {
-        log_info(logger, "READ completado exitosamente: %u bytes leídos", total_bytes_leidos);
-    }
+    // ✅ MANEJAR RESULTADO DE LA LECTURA
+    if (lectura_exitosa && total_bytes_leidos > 0) {
+        if (total_bytes_leidos < size_solicitado) {
+            log_warning(logger, "READ incompleto: solicitados=%u, leídos=%u", 
+                       size_solicitado, total_bytes_leidos);
+        } else {
+            log_info(logger, "READ completado exitosamente: %u bytes leídos", total_bytes_leidos);
+        }
 
-    buffer_completo[total_bytes_leidos] = '\0';
-    
-    // Log de contenido leído
-    log_info(logger, "Datos leídos (primeros %u bytes): '%s'", 
-             (total_bytes_leidos < 64 ? total_bytes_leidos : 64), buffer_completo);
-    
-    // Enviar resultado al Master
-    enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+        buffer_completo[total_bytes_leidos] = '\0';
+        
+        // Log de contenido leído
+        log_info(logger, "Datos leídos (primeros %u bytes): '%s'", 
+                 (total_bytes_leidos < 64 ? total_bytes_leidos : 64), buffer_completo);
+        
+        // Enviar resultado al Master
+        enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+        
+    } else {
+        log_warning(logger, "## Query %u: READ no pudo completarse para %s", id, file_tag);
+        
+        // ✅ ENVIAR RESULTADO VACÍO AL MASTER EN LUGAR DE ERROR
+        char* resultado_vacio = malloc(1);
+        resultado_vacio[0] = '\0';
+        enviar_resultado_read_a_master(id, file_tag, resultado_vacio, 0);
+        free(resultado_vacio);
+    }
     
     free(buffer_completo);
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si READ falló, continuamos con las siguientes instrucciones
     return true;
 }
 

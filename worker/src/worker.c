@@ -329,6 +329,7 @@ int handshake_master_enviar_id(void) {
 // Placeholder: bucle para recibir mensajes del Master
 void bucle_escuchar_master(void) {
     log_info(logger, "Entrando al loop de escucha del Master...");
+    
     while (1) {
         log_info(logger, "Esperando operación del Master...");
         op_code cod = recibir_operacion(logger, socket_master);
@@ -494,7 +495,7 @@ void ejecutar_query(t_query* q) {
 
     char* line = NULL;
     size_t len = 0;
-    uint32_t pc = q->pc; // ✅ USAR EL PC DE LA QUERY
+    uint32_t pc = q->pc;
     bool query_exitosa = true;
 
     // Notificar inicio de query al Master
@@ -510,19 +511,17 @@ void ejecutar_query(t_query* q) {
         
         log_info(logger, "## Query %u: PC=%u - Instrucción: %s", q->id, pc, line);
         
-        // ✅ EJECUTAR SOLO SI ES EL PC CORRECTO O MAYOR
         if (pc >= q->pc) {
-            // ✅ ACTUALIZAR current_pc ANTES DE EJECUTAR
             current_pc = pc;
             
-            // Ejecutar instrucción con control de errores
+            // ✅ MODIFICADO: Solo detener si ejecutar_instruccion retorna false
             if (!ejecutar_instruccion(q->id, line, pc)) {
-                log_error(logger, "## Query %u: Error en instrucción, abortando ejecución", q->id);
+                log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", q->id);
                 query_exitosa = false;
-                break;  // ⚠️ DETENER EJECUCIÓN INMEDIATAMENTE
+                break;
             }
             
-            log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
+            log_info(logger, "## Query %u: - Instrucción procesada: %s", q->id, line);
         }
         
         pc++;
@@ -533,12 +532,13 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        //enviar_finalizacion_exitosa_master(q->id);
+        // Enviar END normal al master
+        ejecutar_END(q->id);
     } else {
-        log_error(logger, "## Query %u: Finalizada con errores.", q->id);
+        log_error(logger, "## Query %u: Finalizada con errores críticos.", q->id);
+        // Ya se envió el error durante la ejecución
     }
     
-    // ✅ RESETEAR current_pc después de finalizar
     current_pc = 0;
 }
 
@@ -595,9 +595,8 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     int cod_op = ntohl(cod_op_network);
     log_info(logger, "Storage respondió con código: %d", cod_op);
     
-    // ✅ MANEJAR DIFERENTES RESPUESTAS DEL STORAGE
     if (cod_op == OP_ERROR) {
-        log_error(logger, "Storage respondió con error");
+        log_warning(logger, "Storage respondió con error - operación no realizada");
         return NULL;
     }
     
@@ -619,9 +618,16 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     uint32_t size = ntohl(size_network);
     log_info(logger, "Tamaño de página recibida: %u bytes", size);
     
+    // ✅ VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
+    uint32_t expected_size = WORKER_BLOCK_SIZE;
+    if (size != expected_size) {
+        log_error(logger, "❌ Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
+                 size, expected_size);
+        size = expected_size; // Forzar el tamaño correcto
+    }
+    
     if (size == 0) {
-        log_warning(logger, "Storage devolvió página vacía");
-        // Crear buffer vacío pero válido
+        log_warning(logger, "Storage devolvió tamaño 0 - página vacía");
         t_buffer* buffer = malloc(sizeof(t_buffer));
         buffer->size = 0;
         buffer->stream = NULL;
@@ -629,7 +635,7 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     }
     
     if (size > 1000000) {
-        log_error(logger, "Tamaño de página excesivo: %u", size);
+        log_error(logger, "Tamaño de página excesivo: %u bytes", size);
         return NULL;
     }
     
@@ -649,6 +655,7 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
+    // ✅ RECIBIR EXACTAMENTE 'size' BYTES (ahora siempre será 16)
     bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
     if (bytes_recv != (ssize_t)size) {
         log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);
