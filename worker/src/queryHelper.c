@@ -328,7 +328,6 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     return resultado;  // ⚠️ Si esto es false, la query debería detenerse
 }
 
-
 static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
@@ -609,8 +608,6 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     free(buffer_completo);
     return true;
 }
-
-
 
 static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);

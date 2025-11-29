@@ -78,8 +78,6 @@ void iniciar_logger_worker(void)
     log_info(logger, "Logger del Worker inicializado");
 }
 
-
-
 t_config* iniciar_config(char* config_path)
 {	
     printf("Archivo de configuración solicitado: %s\n", config_path);
@@ -535,7 +533,7 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        enviar_finalizacion_exitosa_master(q->id);
+        //enviar_finalizacion_exitosa_master(q->id);
     } else {
         log_error(logger, "## Query %u: Finalizada con errores.", q->id);
     }

@@ -2387,7 +2387,14 @@ int storage_write_block(storage_t* storage, const char* filename, const char* ta
             return -1;
         }
         
-        write(fd, data, storage->block_size);
+        ssize_t written = write(fd, data, storage->block_size);
+
+        // ✅ Verificar que se escribió todo el contenido
+        if (written != storage->block_size) {
+            log_error(logger, "Escritura incompleta: %zd de %zu bytes", written, storage->block_size);
+            close(fd);
+            return -1;
+        }
         close(fd);
         
         // Actualizar bloque lógico
@@ -3006,7 +3013,6 @@ void manejar_commit_file(int socket_cliente) {
     log_info(logger, "COMMIT_FILE - Procesamiento completamente finalizado");
 }
 
-
 // READ
 int storage_read_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, void* buffer, size_t buffer_size) {
     pthread_mutex_lock(&storage->mutex);
@@ -3568,7 +3574,6 @@ void manejar_tag_file(int socket_cliente) {
 
     log_info(logger, "TAG_FILE - Procesamiento completamente finalizado");
 }
-
 
 // DELETE
 int storage_delete_tag(storage_t* storage, const char* filename, const char* tag) {

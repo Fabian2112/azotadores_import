@@ -174,6 +174,7 @@ typedef enum
     BLOCK_SIZE = 101,
     HANDSHAKE_WORKER = 102,
     CONFIRMATION = 103,
+    HANDSHAKE_QUERY_CONTROL = 105,
 
     //Operaciones Archivos
     OP_CREATE = 200,
@@ -210,6 +211,7 @@ typedef enum
     //Otros
     ASSIGN_QUERY = 104,
     READ = 400,
+    NUEVA_QUERY = 401,
     DUMP_MEMORY,    
     EXIT,
     SYSCALL_ERROR,

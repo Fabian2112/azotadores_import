@@ -8,87 +8,44 @@ t_query_info* query_info_global = NULL;
 pthread_t hilo_escucha;
 bool sistema_activo = true;
 
-
 void enviar_nueva_query(char* archivo, int prioridad) {
-    log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d", 
+    log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d",
              archivo, prioridad);
-    
-    printf("\n");
-    printf("┌────────────────────────────────────────────────┐\n");
-    printf("│         ENVIANDO NUEVA QUERY AL MASTER         │\n");
-    printf("├────────────────────────────────────────────────┤\n");
-    printf("│ Archivo:   %-35s │\n", archivo);
-    printf("│ Prioridad: %-35d │\n", prioridad);
-    printf("└────────────────────────────────────────────────┘\n");
-    printf("\n");
-    
-    // 1. PRIMERO enviar el código de operación por separado
-    op_code cod_op = QUERY_CONTROL;
-    log_info(logger, "Enviando código de operación: %d", cod_op);
-    
-    ssize_t bytes_sent = send(query_info_global->socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar código de operación al Master");
-        printf("✗ Error al enviar código de operación\n\n");
-        return;
-    }
-    
-    log_info(logger, "Código de operación enviado exitosamente");
 
-    // 2. CALCULAR TAMAÑO TOTAL DEL PAQUETE
-    int tam_path = strlen(archivo) + 1; // +1 para '\0'
-    uint32_t tam_total = tam_path + sizeof(int); // path + prioridad
-    
-    log_info(logger, "Tamaño del paquete: path=%d bytes + prioridad=%zu bytes = total=%u bytes", 
-             tam_path, sizeof(int), tam_total);
-
-    // 3. ENVIAR TAMAÑO DEL PAQUETE
-    log_info(logger, "Enviando tamaño del paquete: %u bytes", tam_total);
-    bytes_sent = send(query_info_global->socket_master, &tam_total, sizeof(uint32_t), MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar tamaño del paquete");
-        printf("✗ Error al enviar tamaño del paquete\n\n");
+    if (query_info_global->socket_master <= 0) {
+        log_error(logger, "Socket inválido: no hay conexión con el Master");
         return;
     }
 
-    // 4. ENVIAR DATOS DEL PAQUETE (path + prioridad)
-    log_info(logger, "Enviando datos del paquete...");
-    
-    // Crear buffer temporal para los datos
-    void* buffer_datos = malloc(tam_total);
-    if (buffer_datos == NULL) {
-        log_error(logger, "Error al allocar memoria para buffer de datos");
-        printf("✗ Error de memoria\n\n");
-        return;
-    }
-    
-    char* cursor = (char*)buffer_datos;
-    
-    // Copiar path (incluyendo el \0)
-    memcpy(cursor, archivo, tam_path);
-    cursor += tam_path;
-    log_info(logger, "Path copiado al buffer: '%s' (%d bytes)", archivo, tam_path);
-    
-    // Copiar prioridad
-    memcpy(cursor, &prioridad, sizeof(int));
-    log_info(logger, "Prioridad copiada al buffer: %d (%zu bytes)", prioridad, sizeof(int));
-    
-    // Enviar datos completos
-    bytes_sent = send(query_info_global->socket_master, buffer_datos, tam_total, MSG_NOSIGNAL);
+    // ✅ Enviar directamente el tamaño del path
+    uint32_t tam_path = strlen(archivo) + 1;
+    uint32_t tam_path_network = htonl(tam_path);
+    ssize_t bytes_sent = send(query_info_global->socket_master, &tam_path_network, sizeof(uint32_t), MSG_NOSIGNAL);
     if (bytes_sent <= 0) {
-        log_error(logger, "Error al enviar datos del paquete");
-        printf("✗ Error al enviar datos del paquete\n\n");
-        free(buffer_datos);
+        log_error(logger, "Error al enviar tamaño del path");
         return;
     }
-    
-    log_info(logger, "Datos del paquete enviados exitosamente - Total: %ld bytes", bytes_sent);
-    
-    // Liberar buffer temporal
-    free(buffer_datos);
-    
+    log_info(logger, "Tamaño del path enviado: %u bytes", tam_path);
+
+    // ✅ Enviar el path
+    bytes_sent = send(query_info_global->socket_master, archivo, tam_path, MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar path");
+        return;
+    }
+    log_info(logger, "Path enviado: '%s'", archivo);
+
+    // ✅ Enviar la prioridad
+    int prioridad_network = htonl(prioridad);
+    bytes_sent = send(query_info_global->socket_master, &prioridad_network, sizeof(int), MSG_NOSIGNAL);
+    if (bytes_sent <= 0) {
+        log_error(logger, "Error al enviar prioridad");
+        return;
+    }
+    log_info(logger, "Prioridad enviada: %d", prioridad);
+
+    log_info(logger, "## Query enviada correctamente al Master");
     printf("✓ Query enviada exitosamente al Master\n\n");
-    log_info(logger, "Solicitud de Query enviada exitosamente");
 }
 
 void* escuchar_respuestas_master(void* args) {
@@ -232,7 +189,6 @@ void* escuchar_respuestas_master(void* args) {
     log_info(logger, "Hilo de escucha finalizado");
     return NULL;
 }
-
 
 void procesar_comando_query(char* comando) {
     // Dividir el comando en archivo y prioridad
@@ -531,6 +487,41 @@ t_config_query* cargar_configuracion(char* path_config) {
     return config_query;
 }
 
+void realizar_handshake_con_master(int socket_master) {
+
+    op_code handshake = HANDSHAKE_QUERY_CONTROL;
+
+    log_info(logger, "Enviando handshake QUERY_CONTROL (%d) al Master...", handshake);
+
+    // Enviar handshake
+    if (send(socket_master, &handshake, sizeof(op_code), 0) <= 0) {
+        log_error(logger, "Error enviando handshake al Master");
+        close(socket_master);
+        exit(EXIT_FAILURE);
+    }
+
+    log_info(logger, "Handshake enviado. Esperando confirmación...");
+
+    // Esperar confirmación del Master
+    op_code respuesta;
+    int bytes = recv(socket_master, &respuesta, sizeof(op_code), MSG_WAITALL);
+
+    if (bytes <= 0) {
+        log_error(logger, "El Master se desconectó o no envió confirmación");
+        close(socket_master);
+        exit(EXIT_FAILURE);
+    }
+
+    if (respuesta == CONFIRMATION) {
+        log_info(logger, "Handshake aceptado por Master (CONFIRMATION recibido)");
+    } else {
+        log_error(logger, "Master devolvió handshake inválido. Código recibido: %d", respuesta);
+        close(socket_master);
+        exit(EXIT_FAILURE);
+    }
+}
+
+
 void conectar_con_master(t_query_info* query_info, t_config_query* config) {
     log_info(logger, "Intentando conectar con Master en %s:%d", 
              config->ip_master, config->puerto_master);
@@ -545,6 +536,11 @@ void conectar_con_master(t_query_info* query_info, t_config_query* config) {
     
     log_info(logger, "## Conexión al Master exitosa. IP: %s, Puerto: %d", 
              config->ip_master, config->puerto_master);
+
+    // ENVIAR HANDSHAKE INMEDIATAMENTE AL CONECTAR
+    realizar_handshake_con_master(query_info->socket_master);
+        
+    log_info(logger, "Conexión con Master establecida correctamente");
 }
 
 void enviar_solicitud_query(t_query_info* query_info) {

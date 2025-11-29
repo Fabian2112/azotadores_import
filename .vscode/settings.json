@@ -64,6 +64,14 @@
     "server.h": "c",
     "stdio.h": "c",
     "functional": "c",
-    "storage.h": "c"
-  }
+    "storage.h": "c",
+    "*.dat": "plaintext"
+  },
+  "files.encoding": "utf8",
+    "files.autoGuessEncoding": true,
+    "files.readonlyInclude": {
+        "**/*.dat": true
+    },
+    "workbench.editor.enablePreview": true,
+    "diffEditor.ignoreTrimWhitespace": true
 }

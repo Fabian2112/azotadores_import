@@ -3,6 +3,15 @@
 
 #include <conexion.h>
 
+// ORDEN CORRECTO para evitar deadlocks: queries -> workers -> planificacion
+#define LOCK_QUERIES() pthread_mutex_lock(&mutex_queries)
+#define LOCK_WORKERS() pthread_mutex_lock(&mutex_workers)  
+#define LOCK_PLANIFICACION() pthread_mutex_lock(&mutex_planificacion)
+
+#define UNLOCK_QUERIES() pthread_mutex_unlock(&mutex_queries)
+#define UNLOCK_WORKERS() pthread_mutex_unlock(&mutex_workers)
+#define UNLOCK_PLANIFICACION() pthread_mutex_unlock(&mutex_planificacion)
+
 
 // ==================== ESTRUCTURAS ====================
 
