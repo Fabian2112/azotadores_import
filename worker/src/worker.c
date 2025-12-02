@@ -39,7 +39,7 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     WORKER_ID = strdup(worker_id);
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
     
-    // DEBUG: Mostrar propiedades cargadas (aquí SÍ podemos usar logger)
+    // Mostrar propiedades cargadas
     log_info(logger, "=== DEBUG: Propiedades Worker cargadas ===");
     
     char* propiedades[] = {
@@ -231,13 +231,13 @@ int handshake_storage_pedir_blocksize(void) {
     
     uint32_t block_size_recibido = ntohl(block_size_network);
     
-    // ✅ VERIFICACIÓN CRÍTICA: Storage responde con el tamaño que REALMENTE usa
+    // VERIFICACIÓN CRÍTICA: Storage responde con el tamaño que REALMENTE usa
     log_info(logger, "BLOCK_SIZE recibido del Storage: %u bytes", block_size_recibido);
     
-    // ✅ USAR EL TAMAÑO REAL - NO EL CONFIGURADO
+    // USAR EL TAMAÑO REAL - NO EL CONFIGURADO
     WORKER_BLOCK_SIZE = block_size_recibido;
     
-    log_info(logger, "✅ Handshake Storage OK. BLOCK_SIZE = %u bytes (valor REAL del Storage)", 
+    log_info(logger, "Handshake Storage OK. BLOCK_SIZE = %u bytes (valor REAL del Storage)", 
              WORKER_BLOCK_SIZE);
 
     return 0;
@@ -514,7 +514,7 @@ void ejecutar_query(t_query* q) {
         if (pc >= q->pc) {
             current_pc = pc;
             
-            // ✅ MODIFICADO: Solo detener si ejecutar_instruccion retorna false
+            // Solo detener si ejecutar_instruccion retorna false
             if (!ejecutar_instruccion(q->id, line, pc)) {
                 log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", q->id);
                 query_exitosa = false;
@@ -618,10 +618,10 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     uint32_t size = ntohl(size_network);
     log_info(logger, "Tamaño de página recibida: %u bytes", size);
     
-    // ✅ VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
+    // VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
     uint32_t expected_size = WORKER_BLOCK_SIZE;
     if (size != expected_size) {
-        log_error(logger, "❌ Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
+        log_error(logger, "Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
                  size, expected_size);
         size = expected_size; // Forzar el tamaño correcto
     }
@@ -655,7 +655,7 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    // ✅ RECIBIR EXACTAMENTE 'size' BYTES (ahora siempre será 16)
+    // RECIBIR EXACTAMENTE 'size' BYTES
     bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
     if (bytes_recv != (ssize_t)size) {
         log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);

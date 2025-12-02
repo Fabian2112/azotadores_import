@@ -125,6 +125,7 @@ void procesar_mensajes_worker(t_worker* worker);
 void procesar_lectura_worker(t_log* logger, t_worker* worker, void* buffer);
 void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
+void manejar_desconexion_worker_inmediata(t_worker* worker);
 
 // ==================== COMUNICACIÓN ====================
 

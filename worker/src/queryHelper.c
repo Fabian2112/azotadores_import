@@ -102,10 +102,10 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
         return;
     }
     
-    // ✅ ESPERAR BREVE CONFIRMACIÓN
+    // ESPERAR BREVE CONFIRMACIÓN
     usleep(10000); // 10ms para que el Storage procese
     
-    log_info(logger, "✅ PC enviado exitosamente al Storage: %u", pc);
+    log_info(logger, "PC enviado exitosamente al Storage: %u", pc);
 }
 
 // FUNCIONES DE EJECUCION
@@ -121,7 +121,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
         return true;
     }
 
-    // ✅ LOG DETALLADO DE PARSING
+    // LOG DETALLADO DE PARSING
     log_info(logger, "## Query %u: Token principal: '%s'", id, token);
     t_query_instruccion inst = instruccion_from_string(token);
     
@@ -171,7 +171,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1 && arg2 && arg3) {
                 log_info(logger, "## Query %u: EJECUTANDO READ %s %s %s", id, arg1, arg2, arg3);
                 resultado = ejecutar_READ(id, arg1, arg2, arg3);
-                // ✅ READ NO ES CRÍTICO - puede fallar sin detener query
+                // READ NO ES CRÍTICO - puede fallar sin detener query
                 es_operacion_critica = false;
             } else {
                 log_error(logger, "## Query %u: READ requiere 3 parámetros", id);
@@ -230,13 +230,13 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
 
     free(copia);
     
-    // ✅ SOLO DETENER QUERY SI ES UNA OPERACIÓN CRÍTICA QUE FALLÓ
+    // SOLO DETENER QUERY SI ES UNA OPERACIÓN CRÍTICA QUE FALLÓ
     if (!resultado && es_operacion_critica) {
         log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", id);
         return false;
     }
     
-    // ✅ SI ES ERROR NO CRÍTICO, CONTINUAR
+    // SI ES ERROR NO CRÍTICO, CONTINUAR
     if (!resultado) {
         log_warning(logger, "## Query %u: Operación no ejecutada, continuando con siguiente instrucción", id);
     }
@@ -261,7 +261,7 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
         return;
     }
 
-    // ✅ PERMITIR DATOS NULL O SIZE 0 (para errores no críticos)
+    // PERMITIR DATOS NULL O SIZE 0 (para errores no críticos)
     if (datos == NULL || size == 0) {
         log_warning(logger, "Enviando resultado READ vacío para Query %u (error no crítico)", query_id);
         // Enviar resultado vacío en lugar de no enviar nada
@@ -280,7 +280,7 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
     // Agregar query_id (4 bytes)
     agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
     
-    // ✅ AGREGAR FILE_TAG (asegurarse que no sea NULL)
+    // AGREGAR FILE_TAG (asegurarse que no sea NULL)
     const char* safe_file_tag = file_tag ? file_tag : "unknown:BASE";
     agregar_a_paquete(paquete, (void*)safe_file_tag, strlen(safe_file_tag) + 1);
     
@@ -334,18 +334,18 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     // Esperar respuesta
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
     
-    // ✅ VERIFICACIÓN ESTRICTA
+    // VERIFICACIÓN ESTRICTA
     if (resultado) {
         log_info(logger, "✅ CREATE %s:%s exitoso en Storage", filename, tag);
     } else {
-        log_error(logger, "❌ CREATE %s:%s falló en Storage", filename, tag);
-        // ❌ DETENER LA QUERY INMEDIATAMENTE SI EL CREATE FALLA
+        log_error(logger, "CREATE %s:%s falló en Storage", filename, tag);
+        // DETENER LA QUERY INMEDIATAMENTE SI EL CREATE FALLA
         enviar_error_a_master(id, "CREATE falló - no se puede continuar la query");
     }
     
     free(filename);
     free(tag);
-    return resultado;  // ⚠️ Si esto es false, la query debería detenerse
+    return resultado;  // Si esto es false, la query debería detenerse
 }
 
 static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
@@ -380,7 +380,7 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
         log_error(logger, "Error enviando tamaño en TRUNCATE");
         free(filename);
         free(tag);
-        return false;  // CORREGIDO: retornar false en lugar de return sin valor
+        return false;  // Retornar false en lugar de return sin valor
     }
     
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
@@ -454,9 +454,9 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
 
     if (!resultado) {
-        // ✅ DIFERENCIAR TIPOS DE ERROR
-        log_warning(logger, "⚠️ WRITE no ejecutado en %s:%s (posiblemente COMMITTED)", filename, tag);
-        // ✅ NO ENVIAR ERROR AL MASTER - CONTINUAR EJECUCIÓN
+        // DIFERENCIAR TIPOS DE ERROR
+        log_warning(logger, "WRITE no ejecutado en %s:%s (posiblemente COMMITTED)", filename, tag);
+        // NO ENVIAR ERROR AL MASTER - CONTINUAR EJECUCIÓN
         // NO llamar a enviar_error_a_master aquí
     } else {
         log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
@@ -465,7 +465,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     free(filename);
     free(tag);
     
-    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
     // Incluso si el WRITE falló, continuamos con las siguientes instrucciones
     return true;
 }
@@ -486,7 +486,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     enviar_pc_a_storage(current_pc, socket_storage);
     usleep(50000);
 
-    // ✅ CALCULAR BLOQUES CON BLOCK_SIZE=16
+    // CALCULAR BLOQUES CON BLOCK_SIZE=16
     uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
     uint32_t offset_inicial = direccion % WORKER_BLOCK_SIZE;
     uint32_t direccion_final = direccion + size_solicitado - 1;
@@ -499,7 +499,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     char* buffer_completo = malloc(size_solicitado + 1);
     if (!buffer_completo) {
         log_error(logger, "Error al allocar buffer para READ");
-        // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+        // NO ES CRÍTICO - CONTINUAR QUERY
         log_warning(logger, "## Query %u: READ falló por falta de memoria, continuando query", id);
         return true;
     }
@@ -510,7 +510,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 
     bool lectura_exitosa = true;
 
-    // ✅ LEER CADA BLOQUE REQUERIDO
+    // LEER CADA BLOQUE REQUERIDO
     for (uint32_t bloque_actual = bloque_inicial; 
          bloque_actual <= bloque_final && bytes_restantes > 0; 
          bloque_actual++) {
@@ -529,7 +529,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         
         if (send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar OP_READ al Storage");
-            // ✅ NO ES CRÍTICO - CONTINUAR
+            // NO ES CRÍTICO - CONTINUAR
             log_warning(logger, "## Query %u: Error de comunicación en READ, continuando query", id);
             lectura_exitosa = false;
             break;
@@ -542,7 +542,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         if (send(socket_storage, &tam_file_tag_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
             send(socket_storage, file_tag, tam_file_tag, MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar file_tag al Storage");
-            // ✅ NO ES CRÍTICO - CONTINUAR
+            // NO ES CRÍTICO - CONTINUAR
             lectura_exitosa = false;
             break;
         }
@@ -551,7 +551,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         uint32_t bloque_network = htonl(bloque_actual);
         if (send(socket_storage, &bloque_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
             log_error(logger, "Error al enviar número de bloque al Storage");
-            // ✅ NO ES CRÍTICO - CONTINUAR
+            // NO ES CRÍTICO - CONTINUAR
             lectura_exitosa = false;
             break;
         }
@@ -563,7 +563,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         
         if (!bloque_buffer) {
             log_error(logger, "Error al recibir bloque %u del Storage", bloque_actual);
-            // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+            // NO ES CRÍTICO - CONTINUAR QUERY
             log_warning(logger, "## Query %u: Bloque %u no disponible, continuando query", id, bloque_actual);
             lectura_exitosa = false;
             break;
@@ -571,7 +571,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 
         log_info(logger, "Bloque %u recibido - %u bytes", bloque_actual, bloque_buffer->size);
 
-        // ✅ VERIFICAR SI EL STORAGE ENVIÓ UN ERROR
+        // VERIFICAR SI EL STORAGE ENVIÓ UN ERROR
         if (bloque_buffer->size == 0 || bloque_buffer->stream == NULL) {
             log_warning(logger, "## Query %u: Bloque %u vacío o error del Storage", id, bloque_actual);
             free(bloque_buffer->stream);
@@ -586,7 +586,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
                      offset_en_bloque, bloque_buffer->size);
             free(bloque_buffer->stream);
             free(bloque_buffer);
-            // ✅ NO ES CRÍTICO - CONTINUAR QUERY
+            // NO ES CRÍTICO - CONTINUAR QUERY
             log_warning(logger, "## Query %u: Offset fuera de rango en READ, continuando query", id);
             lectura_exitosa = false;
             break;
@@ -619,7 +619,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         free(bloque_buffer);
     }
 
-    // ✅ MANEJAR RESULTADO DE LA LECTURA
+    // MANEJAR RESULTADO DE LA LECTURA
     if (lectura_exitosa && total_bytes_leidos > 0) {
         if (total_bytes_leidos < size_solicitado) {
             log_warning(logger, "READ incompleto: solicitados=%u, leídos=%u", 
@@ -640,7 +640,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     } else {
         log_warning(logger, "## Query %u: READ no pudo completarse para %s", id, file_tag);
         
-        // ✅ ENVIAR RESULTADO VACÍO AL MASTER EN LUGAR DE ERROR
+        // ENVIAR RESULTADO VACÍO AL MASTER EN LUGAR DE ERROR
         char* resultado_vacio = malloc(1);
         resultado_vacio[0] = '\0';
         enviar_resultado_read_a_master(id, file_tag, resultado_vacio, 0);
@@ -649,7 +649,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     
     free(buffer_completo);
     
-    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
     // Incluso si READ falló, continuamos con las siguientes instrucciones
     return true;
 }
@@ -877,7 +877,7 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
 bool ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
 
-    // ✅ ENVIAR PC FINAL AL STORAGE ANTES DE FINALIZAR
+    // ENVIAR PC FINAL AL STORAGE ANTES DE FINALIZAR
     if (socket_storage >= 0) {
         log_info(logger, "Enviando PC final al Storage: %u", current_pc);
         enviar_pc_a_storage(current_pc, socket_storage);
@@ -892,7 +892,7 @@ bool ejecutar_END(uint32_t id) {
         return false;
     }
     
-    log_info(logger, "✅ END (201) enviado al Master para query %u (PC: %u)", id, current_pc);
+    log_info(logger, "END (201) enviado al Master para query %u (PC: %u)", id, current_pc);
 
     // 2. Informar al Storage con OP_END (209) si está conectado
     if (socket_storage != -1) {
@@ -908,13 +908,13 @@ bool ejecutar_END(uint32_t id) {
             send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
             send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
             
-            log_info(logger, "✅ OP_END (209) enviado al Storage para worker %s", WORKER_ID);
+            log_info(logger, "OP_END (209) enviado al Storage para worker %s", WORKER_ID);
         }
     }
 
-    log_info(logger, "✅ Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
+    log_info(logger, "Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
     
-    // ✅ NO RESETEAR current_pc aquí - se hace en ejecutar_query
+    // NO RESETEAR current_pc aquí - se hace en ejecutar_query
     
     return true;
 }

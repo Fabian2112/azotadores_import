@@ -7,6 +7,7 @@ t_config_query* config_global = NULL;
 t_query_info* query_info_global = NULL;
 pthread_t hilo_escucha;
 bool sistema_activo = true;
+int contador_queries = 0;
 
 void enviar_nueva_query(char* archivo, int prioridad) {
     log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d",
@@ -44,8 +45,22 @@ void enviar_nueva_query(char* archivo, int prioridad) {
     }
     log_info(logger, "Prioridad enviada: %d", prioridad);
 
+    // INCREMENTAR CONTADOR DE QUERIES ENVIADAS
+    contador_queries++;
+    
     log_info(logger, "## Query enviada correctamente al Master");
-    printf("✓ Query enviada exitosamente al Master\n\n");
+    
+    // MOSTRAR MENSAJE CON CONTADOR
+    printf("\n");
+    printf("╔════════════════════════════════════════════════╗\n");
+    printf("║          QUERY ENVIADA EXITOSAMENTE            ║\n");
+    printf("╠════════════════════════════════════════════════╣\n");
+    printf("║ Archivo:   %-35s ║\n", archivo);
+    printf("║ Prioridad: %-35d ║\n", prioridad);
+    printf("║                                               ║\n");
+    printf("║ Total de queries enviadas: %-19d ║\n", contador_queries);
+    printf("╚════════════════════════════════════════════════╝\n");
+    printf("\n");
 }
 
 void* escuchar_respuestas_master(void* args) {
@@ -267,6 +282,9 @@ void mostrar_ayuda(void) {
     printf("║   Envía una nueva query al Master              ║\n");
     printf("║   Ejemplo: QUERY query_ejemplo.txt 2           ║\n");
     printf("║                                                ║\n");
+    printf("║ stats                                          ║\n");
+    printf("║   Muestra estadísticas de queries enviadas     ║\n");
+    printf("║                                                ║\n");
     printf("║ help                                           ║\n");
     printf("║   Muestra esta ayuda                           ║\n");
     printf("║                                                ║\n");
@@ -377,6 +395,16 @@ int main(int argc, char* argv[]) {
         }
         else if (strcmp(comando, "help") == 0) {
             mostrar_ayuda();
+        }else if (strcmp(comando, "stats") == 0) {
+            printf("\n");
+            printf("╔════════════════════════════════════════════════╗\n");
+            printf("║              ESTADÍSTICAS                      ║\n");
+            printf("╠════════════════════════════════════════════════╣\n");
+            printf("║ Queries enviadas al Master: %-17d ║\n", contador_queries);
+            printf("║ Conexión activa: %-27s ║\n", 
+                query_info_global->socket_master > 0 ? "SÍ" : "NO");
+            printf("╚════════════════════════════════════════════════╝\n");
+            printf("\n");
         }
         else {
             printf("Comando no reconocido: '%s'\n", comando);
