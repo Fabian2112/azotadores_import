@@ -422,8 +422,7 @@ void iniciar_servidor_storage() {
 
             pthread_mutex_unlock(&mutex_workers_storage);
 
-            log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d", 
-         worker->worker_id, cantidad_workers);
+            logging_conexion_worker_storage(worker, cantidad_workers);
 
             // Si el Worker envió GET_BLOCK_SIZE, responder inmediatamente
             if (cod_op == GET_BLOCK_SIZE) {
@@ -464,12 +463,11 @@ void* atender_worker_storage(void* args) {
     
     log_info(logger, "Iniciando atención al Worker %d", worker->worker_id);
     
-    // ✅ CARGAR CONFIGURACIÓN DEL SUPERBLOQUE CON BÚSQUEDA EN MÚLTIPLES UBICACIONES
+    // CARGAR CONFIGURACIÓN DEL SUPERBLOQUE
     static uint32_t storage_block_size = 0;
     static bool config_cargada = false;
     
     if (!config_cargada) {
-        // ✅ LEER DEL SUPERBLOQUE
         char* ubicaciones_superblock[] = {
             "superblock.config",
             "../superblock.config",
@@ -487,7 +485,7 @@ void* atender_worker_storage(void* args) {
             if (test_file != NULL) {
                 fclose(test_file);
                 ruta_encontrada = ubicaciones_superblock[i];
-                log_info(logger, "✅ superblock.config encontrado en: %s", ruta_encontrada);
+                log_info(logger, "superblock.config encontrado en: %s", ruta_encontrada);
                 break;
             }
         }
@@ -497,26 +495,25 @@ void* atender_worker_storage(void* args) {
             if (superblock_config != NULL) {
                 if (config_has_property(superblock_config, "BLOCK_SIZE")) {
                     storage_block_size = config_get_int_value(superblock_config, "BLOCK_SIZE");
-                    log_info(logger, "✅ BLOCK_SIZE cargado desde superbloque: %u bytes", storage_block_size);
+                    log_info(logger, "BLOCK_SIZE cargado: %u bytes", storage_block_size);
                 } else {
-                    log_error(logger, "❌ No se encontró BLOCK_SIZE en superblock.config");
-                    storage_block_size = 16; // Valor por defecto
+                    log_error(logger, "No se encontró BLOCK_SIZE");
+                    storage_block_size = 16;
                 }
                 config_destroy(superblock_config);
             } else {
-                log_error(logger, "❌ No se pudo cargar superblock.config");
+                log_error(logger, "No se pudo cargar superblock.config");
                 storage_block_size = 16;
             }
         } else {
-            log_error(logger, "❌ No se encontró superblock.config, usando 16 bytes por defecto");
+            log_error(logger, "No se encontró superblock.config");
             storage_block_size = 16;
         }
         config_cargada = true;
     }
     
-    //Procesar mensajes del worker
     bool conexion_activa = true;
-    uint32_t current_pc = 0;
+    uint32_t current_query_id = 0; 
     
     while (conexion_activa && worker->conectado) {
         int cod_op_network;
@@ -534,106 +531,95 @@ void* atender_worker_storage(void* args) {
             case OP_PROGRAM_COUNTER: {
                 uint32_t pc_network;
                 recv(worker->socket_worker, &pc_network, sizeof(uint32_t), MSG_WAITALL);
-                current_pc = ntohl(pc_network);
-                log_info(logger, "PC recibido del Worker %d: %u", worker->worker_id, current_pc);
+                current_query_id = ntohl(pc_network);  
+                log_info(logger, "PC recibido del Worker %d: %u", worker->worker_id, current_query_id);
                 break;
             }
             
             case GET_BLOCK_SIZE: {
                 log_info(logger, "Worker %d solicitó BLOCK_SIZE", worker->worker_id);
                 
-                // ✅ USAR EL BLOCK_SIZE DEL SUPERBLOQUE (16 bytes)
                 int codigo_respuesta = BLOCK_SIZE;
                 int codigo_network = htonl(codigo_respuesta);
-                uint32_t block_size_network = htonl(storage_block_size);  // ← CAMBIO CRÍTICO
+                uint32_t block_size_network = htonl(storage_block_size);
                 
-                log_info(logger, "✅ Enviando BLOCK_SIZE REAL=%u bytes (desde superbloque)", storage_block_size);
+                log_info(logger, "Enviando BLOCK_SIZE=%u bytes", storage_block_size);
                 
-                ssize_t sent1 = send(worker->socket_worker, &codigo_network, sizeof(uint32_t), MSG_NOSIGNAL);
-                ssize_t sent2 = send(worker->socket_worker, &block_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+                send(worker->socket_worker, &codigo_network, sizeof(uint32_t), MSG_NOSIGNAL);
+                send(worker->socket_worker, &block_size_network, sizeof(uint32_t), MSG_NOSIGNAL);
                 
-                if (sent1 <= 0 || sent2 <= 0) {
-                    log_error(logger, "Error al enviar BLOCK_SIZE al Worker %d", worker->worker_id);
-                    conexion_activa = false;
-                } else {
-                    log_info(logger, "✅ BLOCK_SIZE=%u enviado exitosamente al Worker %d", 
-                            storage_block_size, worker->worker_id);
-                }
+                log_info(logger, "BLOCK_SIZE enviado al Worker %d", worker->worker_id);
                 break;
             }
 
             case OP_CREATE: {
                 log_info(logger, "Worker %d solicitó OP_CREATE", worker->worker_id);
-                manejar_create_file(worker->socket_worker);
+                manejar_create_file(worker->socket_worker, current_query_id);  
                 break;
             }
             
             case OP_WRITE: {
                 log_info(logger, "Worker %d solicitó OP_WRITE", worker->worker_id);
-                // ✅ PASAR EL BLOCK_SIZE CORRECTO
-                manejar_write_file(worker->socket_worker);
+                manejar_write_file(worker->socket_worker, current_query_id);  
                 break;
             }
              
             case OP_READ: {
                 log_info(logger, "Worker %d solicitó OP_READ", worker->worker_id);
-                // ✅ PASAR EL BLOCK_SIZE CORRECTO A LA FUNCIÓN DE LECTURA
-                manejar_read_page(worker->socket_worker);
+                manejar_read_page(worker->socket_worker, current_query_id); 
                 break;
             }
             
             case OP_TRUNCATE: {
                 log_info(logger, "Worker %d solicitó OP_TRUNCATE", worker->worker_id);
-                manejar_truncate_file(worker->socket_worker);
+                manejar_truncate_file(worker->socket_worker, current_query_id);
                 break;
             }
             
             case OP_DELETE: {
                 log_info(logger, "Worker %d solicitó OP_DELETE", worker->worker_id);
-                manejar_delete_file(worker->socket_worker);
+                manejar_delete_file(worker->socket_worker, current_query_id); 
                 break;
             }
             
             case OP_TAG: {
                 log_info(logger, "Worker %d solicitó TAG", worker->worker_id);
-                manejar_tag_file(worker->socket_worker);
+                manejar_tag_file(worker->socket_worker, current_query_id);
                 break;
             }
             
             case OP_COMMIT: {
                 log_info(logger, "Worker %d solicitó COMMIT", worker->worker_id);
-                manejar_commit_file(worker->socket_worker);
+                manejar_commit_file(worker->socket_worker, current_query_id); 
                 break;
             }
 
             case OP_FLUSH: {
                 log_info(logger, "Worker %d solicitó FLUSH", worker->worker_id);
-                manejar_flush_file(worker->socket_worker);
+                manejar_flush_file(worker->socket_worker, current_query_id); 
                 break;
             }
 
             case OP_END: {
-            log_info(logger, "Worker %d solicitó OP_END", worker->worker_id);
-            
-            // Recibir ID del worker
-            uint32_t tam_id_network;
-            ssize_t bytes_recv = recv(worker->socket_worker, &tam_id_network, sizeof(uint32_t), MSG_WAITALL);
-            
-            if (bytes_recv > 0) {
-                uint32_t tam_id = ntohl(tam_id_network);
-                char* worker_id = malloc(tam_id);
-                if (worker_id) {
-                    recv(worker->socket_worker, worker_id, tam_id, MSG_WAITALL);
-                    log_info(logger, "Worker %s ha finalizado su query", worker_id);
-                    free(worker_id);
+                log_info(logger, "Worker %d solicitó OP_END", worker->worker_id);
+                
+                uint32_t tam_id_network;
+                ssize_t bytes_recv = recv(worker->socket_worker, &tam_id_network, sizeof(uint32_t), MSG_WAITALL);
+                
+                if (bytes_recv > 0) {
+                    uint32_t tam_id = ntohl(tam_id_network);
+                    char* worker_id = malloc(tam_id);
+                    if (worker_id) {
+                        recv(worker->socket_worker, worker_id, tam_id, MSG_WAITALL);
+                        log_info(logger, "Worker %s ha finalizado su query", worker_id);
+                        free(worker_id);
+                    }
                 }
+                
+                enviar_ok(worker->socket_worker);
+                log_info(logger, "Confirmación OP_END enviada al Worker %d", worker->worker_id);
+                break;
             }
-            
-            // Enviar confirmación
-            enviar_ok(worker->socket_worker);
-            log_info(logger, "Confirmación OP_END enviada al Worker %d", worker->worker_id);
-            break;
-        }
 
             default:
                 log_warning(logger, "Código de operación desconocido del Worker %d: %d", 
@@ -649,8 +635,7 @@ void* atender_worker_storage(void* args) {
     int cantidad_workers = list_size(lista_workers_storage);
     pthread_mutex_unlock(&mutex_workers_storage);
     
-    log_info(logger, "## Worker desconectado | Worker ID: %d | Workers restantes: %d",
-             worker->worker_id, cantidad_workers);
+    logging_desconexion_worker_storage(worker->worker_id, cantidad_workers);
     
     close(worker->socket_worker);
     free(worker);
@@ -1498,14 +1483,14 @@ int storage_create_file(storage_t* storage, const char* filename, const char* ta
     return 0;
 }
 
-void manejar_create_file(int socket_cliente) {
+void manejar_create_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "═══════════════════════════════════════════════");
     log_info(logger, "INICIANDO CREATE_FILE");
     
     // Recibir filename
     char* filename = recibir_string_del_worker(socket_cliente);
     if (!filename) {
-        log_error(logger, "❌ ERROR: No se pudo recibir filename en CREATE");
+        log_error(logger, "ERROR: No se pudo recibir filename en CREATE");
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
         return;
@@ -1514,7 +1499,7 @@ void manejar_create_file(int socket_cliente) {
     // Recibir tag
     char* tag = recibir_string_del_worker(socket_cliente);
     if (!tag) {
-        log_error(logger, "❌ ERROR: No se pudo recibir tag en CREATE");
+        log_error(logger, "ERROR: No se pudo recibir tag en CREATE");
         free(filename);
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
@@ -1523,9 +1508,9 @@ void manejar_create_file(int socket_cliente) {
 
     log_info(logger, "CREATE_FILE recibido: filename='%s', tag='%s'", filename, tag);
     
-    // ✅ VERIFICAR PARÁMETROS
+    // VERIFICAR PARÁMETROS
     if (strlen(filename) == 0) {
-        log_error(logger, "❌ ERROR: filename está vacío");
+        log_error(logger, "ERROR: filename está vacío");
         free(filename);
         free(tag);
         int error = htonl(OP_ERROR);
@@ -1544,35 +1529,24 @@ void manejar_create_file(int socket_cliente) {
     int result = storage_create_file(global_storage, filename, tag);
     
     if (result == 0) {
-        log_info(logger, "✅ CREATE_FILE EXITOSO: %s:%s", filename, tag);
+        logging_file_creado(query_id, filename, tag);
+        
+        log_info(logger, "CREATE_FILE EXITOSO: %s:%s", filename, tag);
         enviar_ok(socket_cliente);
-        
-        // ✅ VERIFICAR QUE REALMENTE SE CREÓ
-        char metadata_path[MAX_PATH_LENGTH];
-        safe_path_join(metadata_path, sizeof(metadata_path),
-                      "%s/%s/%s/%s/%s",
-                      global_storage->root_path, FILES_DIR, filename, tag, METADATA_FILENAME);
-        
-        if (access(metadata_path, F_OK) == 0) {
-            log_info(logger, "✅ VERIFICACIÓN: Metadata creado en %s", metadata_path);
-        } else {
-            log_error(logger, "❌ VERIFICACIÓN FALLIDA: No se encontró metadata en %s", metadata_path);
-        }
     } else {
-        log_error(logger, "❌ CREATE_FILE FALLÓ: %s:%s (código: %d)", filename, tag, result);
+        log_error(logger, "CREATE_FILE FALLÓ: %s:%s", filename, tag);
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
     }
     
     free(filename);
     free(tag);
-    log_info(logger, "═══════════════════════════════════════════════");
 }
 
-int reservar_bloque_libre(storage_t* storage) {
+int reservar_bloque_libre(storage_t* storage, uint32_t query_id) {
     log_info(logger, "Buscando bloque físico libre...");
     
-    // ✅ VERIFICAR QUE EL BITMAP ESTÁ INICIALIZADO
+    // VERIFICAR QUE EL BITMAP ESTÁ INICIALIZADO
     if (!storage->bitmap) {
         log_error(logger, "ERROR CRÍTICO: Bitmap no inicializado");
         return -1;
@@ -1583,15 +1557,15 @@ int reservar_bloque_libre(storage_t* storage) {
         return -1;
     }
     
-    // ✅ BUSCAR BLOQUE LIBRE (empezar desde 1 para evitar bloque 0 del sistema)
+    // BUSCAR BLOQUE LIBRE (empezar desde 1 para evitar bloque 0 del sistema)
     for (int i = 1; i < storage->total_blocks; i++) {
-        // ✅ VERIFICAR ESTADO ACTUAL DEL BLOQUE
+        // VERIFICAR ESTADO ACTUAL DEL BLOQUE
         bool ocupado = bitmap_get(storage->bitmap, i);
         
         if (!ocupado) {
             log_info(logger, "Bloque libre encontrado: %d", i);
             
-            // ✅ RESERVAR BLOQUE
+            // RESERVAR BLOQUE
             bitmap_set(storage->bitmap, i, true);
             if (!bitmap_save(storage->bitmap)) {
                 log_error(logger, "Error al guardar bitmap al reservar bloque %d", i);
@@ -1599,7 +1573,7 @@ int reservar_bloque_libre(storage_t* storage) {
                 return -1;
             }
             
-            // ✅ CREAR ARCHIVO DEL BLOQUE FÍSICO
+            // CREAR ARCHIVO DEL BLOQUE FÍSICO
             char block_path[MAX_PATH_LENGTH * 2];
             int written = snprintf(block_path, sizeof(block_path), 
                                   "%s/%s/block%04d.dat", 
@@ -1612,7 +1586,7 @@ int reservar_bloque_libre(storage_t* storage) {
                 return -1;
             }
             
-            // ✅ CREAR Y INICIALIZAR BLOQUE CON CEROS
+            // CREAR Y INICIALIZAR BLOQUE CON CEROS
             int fd = open(block_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
             if (fd == -1) {
                 log_error(logger, "Error al crear archivo de bloque físico %d: %s", 
@@ -1622,7 +1596,7 @@ int reservar_bloque_libre(storage_t* storage) {
                 return -1;
             }
             
-            // ✅ INICIALIZAR CON CEROS
+            // INICIALIZAR CON CEROS
             char* zero_block = malloc(storage->block_size);
             if (zero_block) {
                 memset(zero_block, 0, storage->block_size);
@@ -1635,13 +1609,14 @@ int reservar_bloque_libre(storage_t* storage) {
             }
             
             close(fd);
+
+            logging_bloque_fisico_reservado(query_id, i);
             
-            log_info(logger, "✅ Bloque físico %d reservado y creado exitosamente", i);
             return i;
         }
     }
     
-    log_error(logger, "❌ No hay bloques físicos libres para reservar");
+    log_error(logger, "No hay bloques físicos libres para reservar");
     return -1;
 }
 
@@ -1719,11 +1694,11 @@ t_list* get_file_blocks(storage_t* storage, const char* filename, const char* ta
 }
 
 // Función para liberar un bloque físico
-void free_physical_block(storage_t* storage, int block_num) {
+void free_physical_block(storage_t* storage, int block_num, uint32_t query_id) {
     if (block_num >= 0 && block_num < storage->total_blocks) {
         bitmap_set(storage->bitmap, block_num, false);
         bitmap_save(storage->bitmap);
-        log_info(logger, "Bloque físico %d liberado", block_num);
+        logging_bloque_fisico_liberado(query_id, block_num);
     }
 }
 
@@ -1905,13 +1880,14 @@ void update_logical_block_link(storage_t* storage, const char* filename, const c
 }
 
 
-int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, size_t new_size) {
+int storage_truncate_file(storage_t* storage, const char* filename, const char* tag, 
+                          size_t new_size, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
     log_info(logger, "TRUNCATE_FILE: Truncando %s:%s a tamaño %zu", filename, tag, new_size);
     
-    // ✅ VERIFICACIONES CRÍTICAS AL INICIO
+    // VERIFICACIONES CRÍTICAS AL INICIO
     if (!storage->bitmap) {
         log_error(logger, "TRUNCATE_FILE: Bitmap no inicializado");
         pthread_mutex_unlock(&storage->mutex);
@@ -1967,7 +1943,7 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
     if (new_size > current_size) {
         for (size_t i = current_block_count; i < new_block_count; i++) {
         // 1) Reservar bloque físico libre
-        int physical_block = reservar_bloque_libre(storage);
+        int physical_block = reservar_bloque_libre(storage, query_id);
         if (physical_block < 0) {
             log_error(logger, "TRUNCATE_FILE: No hay bloques libres para el bloque lógico %zu", i);
             goto cleanup_error;
@@ -2024,7 +2000,7 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
             }*/
 
             if (!referenced && physical_block >= 0) {
-                free_physical_block(storage, physical_block);
+                free_physical_block(storage, physical_block, query_id);
             }
             
             // Eliminar bloque lógico
@@ -2091,7 +2067,7 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
     return -1;
 }
 
-void manejar_truncate_file(int socket_cliente) {
+void manejar_truncate_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando TRUNCATE_FILE");
     
     // Recibir filename
@@ -2145,9 +2121,11 @@ void manejar_truncate_file(int socket_cliente) {
     log_info(logger, "TRUNCATE_FILE recibido: %s:%s, nuevo tamaño: %u", filename, tag, new_size);
     
     // Llamar a la función storage_truncate_file
-    int result = storage_truncate_file(global_storage, filename, tag, new_size);
+    int result = storage_truncate_file(global_storage, filename, tag, new_size, query_id);
     
     if (result == 0) {
+        logging_file_truncado(query_id, filename, tag, new_size);
+
         enviar_ok(socket_cliente);
         log_info(logger, "TRUNCATE_FILE completado para: %s:%s", filename, tag);
     } else {
@@ -2165,9 +2143,9 @@ void manejar_truncate_file(int socket_cliente) {
 
 // WRITE
 // Función para asignar un bloque físico libre
-int allocate_physical_block(storage_t* storage) {
+int allocate_physical_block(storage_t* storage, uint32_t query_id) {
     
-    return reservar_bloque_libre(storage);
+    return reservar_bloque_libre(storage, query_id);
 }
 
 int storage_write_file(storage_t* storage,
@@ -2175,7 +2153,7 @@ int storage_write_file(storage_t* storage,
                        const char* tag,
                        uint32_t offset,
                        const void* data,
-                       uint32_t size) {
+                       uint32_t size, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
 
@@ -2283,7 +2261,7 @@ int storage_write_file(storage_t* storage,
             log_info(logger, "STORAGE_WRITE_FILE: Bloque %d compartido, aplicando Copy-on-Write",
                      current_physical_block);
             
-            int new_physical_block = reservar_bloque_libre(storage);
+            int new_physical_block = reservar_bloque_libre(storage, query_id);
             if (new_physical_block == -1) {
                 log_error(logger, "STORAGE_WRITE_FILE: No hay bloques libres para CoW");
                 break;
@@ -2291,7 +2269,7 @@ int storage_write_file(storage_t* storage,
             
             if (copy_block_content(storage, current_physical_block, new_physical_block) != 0) {
                 log_error(logger, "STORAGE_WRITE_FILE: Error copiando contenido del bloque");
-                free_physical_block(storage, new_physical_block);
+                free_physical_block(storage, new_physical_block, query_id);
                 break;
             }
             
@@ -2400,7 +2378,7 @@ char* get_physical_block_path(storage_t* storage, int block_num) {
     return path;
 }
 
-int storage_write_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, const void* data) {
+int storage_write_block(storage_t* storage, const char* filename, const char* tag, size_t block_num, const void* data, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
@@ -2444,7 +2422,7 @@ int storage_write_block(storage_t* storage, const char* filename, const char* ta
     
     if (shared) {
         // Asignar nuevo bloque físico
-        int new_block = allocate_physical_block(storage);
+        int new_block = allocate_physical_block(storage, query_id);
         if (new_block == -1) {
             log_error(logger, "WRITE_BLOCK: No hay bloques libres");
             list_destroy(blocks);
@@ -2511,7 +2489,7 @@ int storage_write_block(storage_t* storage, const char* filename, const char* ta
     return 0;
 }
 
-void manejar_write_file(int socket_cliente) {
+void manejar_write_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando WRITE_FILE");
 
     // 1) Recibir filename
@@ -2589,12 +2567,14 @@ void manejar_write_file(int socket_cliente) {
              filename, tag, offset, size);
 
     // 6) Llamar a la función de alto nivel que escribe con offset
-    int result = storage_write_file(global_storage, filename, tag, offset, data, size);
+    int result = storage_write_file(global_storage, filename, tag, offset, data, size, query_id);
 
     if (result == 0) {
+        uint32_t bloque_logico = offset / global_storage->block_size;
+        logging_bloque_logico_escrito(query_id, filename, tag, bloque_logico);
+        
         enviar_ok(socket_cliente);
-        log_info(logger, "WRITE_FILE completado para: %s:%s (offset=%u, size=%u)",
-                 filename, tag, offset, size);
+
     } else {
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
@@ -2722,7 +2702,7 @@ int storage_flush_file(storage_t* storage, const char* filename, const char* tag
     return 0;
 }
 
-void manejar_flush_file(int socket_cliente) {
+void manejar_flush_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando FLUSH_FILE");
     
     // Recibir filename
@@ -2846,7 +2826,7 @@ bool is_file_committed(storage_t* storage, const char* filename, const char* tag
     return false;
 }
 
-int storage_commit_tag(storage_t* storage, const char* filename, const char* tag) {
+int storage_commit_tag(storage_t* storage, const char* filename, const char* tag, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
@@ -2954,7 +2934,7 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
             
             // Liberar bloque actual si no es referenciado por otros
             if (!referenced) {
-                free_physical_block(storage, current_block);
+                free_physical_block(storage, current_block, query_id);
             }
             
             // Actualizar bloque lógico para que apunte al bloque existente
@@ -3044,7 +3024,7 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
     return 0;
 }
 
-void manejar_commit_file(int socket_cliente) {
+void manejar_commit_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando COMMIT_FILE");
     
     // Recibir filename
@@ -3072,11 +3052,12 @@ void manejar_commit_file(int socket_cliente) {
     log_info(logger, "COMMIT_FILE recibido para: %s:%s", filename, tag);
     
     // Llamar a la función storage_commit_tag
-    int result = storage_commit_tag(global_storage, filename, tag);
+    int result = storage_commit_tag(global_storage, filename, tag, query_id);
     
     if (result == 0) {
+        logging_commit_tag(query_id, filename, tag);
         enviar_ok(socket_cliente);
-        log_info(logger, "COMMIT_FILE completado para: %s:%s", filename, tag);
+        
     } else {
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
@@ -3185,7 +3166,7 @@ int storage_read_block(storage_t* storage, const char* filename, const char* tag
     return 0; // Éxito
 }
 
-void manejar_read_page(int socket_cliente) {
+void manejar_read_page(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando READ_PAGE");
     
     // Recibir file_tag completo (filename:tag)
@@ -3234,7 +3215,7 @@ void manejar_read_page(int socket_cliente) {
     
     log_info(logger, "READ_PAGE parseado: filename='%s', tag='%s'", filename, tag);
     
-    // ✅ Allocar buffer con el tamaño REAL del bloque del Storage
+    // Allocar buffer con el tamaño REAL del bloque del Storage
     void* buffer = malloc(global_storage->block_size);
     if (!buffer) {
         log_error(logger, "Error al allocar buffer para lectura");
@@ -3246,24 +3227,22 @@ void manejar_read_page(int socket_cliente) {
         return;
     }
     
-    // ✅ Inicializar con ceros
+    // Inicializar con ceros
     memset(buffer, 0, global_storage->block_size);
     
-    // Leer el bloque usando storage_read_block
     // Leer el bloque usando storage_read_block
     int result = storage_read_block(global_storage, filename, tag, pagina, 
                                     buffer, global_storage->block_size);
     
-    // ✅ MANEJAR DIFERENTES RESULTADOS
+    // MANEJAR DIFERENTES RESULTADOS
     if (result == -2) {
-        // ✅ CASO ESPECIAL: Bloque fuera de límites - ENVIAR BLOQUE VACÍO
-        log_warning(logger, "READ_PAGE: Bloque %u fuera de límites para %s:%s - enviando bloque vacío", 
-                   pagina, filename, tag);
+        // CASO ESPECIAL: Bloque fuera de límites - ENVIAR BLOQUE VACÍO
+        logging_bloque_logico_leido(query_id, filename, tag, pagina);
         
         // Enviar respuesta exitosa con bloque vacío
         enviar_ok(socket_cliente);
         
-        // ✅ CORREGIR: Enviar el tamaño CORRECTO del bloque (16 bytes)
+        // Enviar el tamaño CORRECTO del bloque (16 bytes)
         uint32_t size = global_storage->block_size; // Esto debería ser 16
         uint32_t size_network = htonl(size);
         
@@ -3276,7 +3255,7 @@ void manejar_read_page(int socket_cliente) {
             log_info(logger, "Tamaño enviado: %zd bytes", sent_bytes);
         }
         
-        // ✅ CORREGIR: Enviar exactamente 'size' bytes de datos
+        // Enviar exactamente 'size' bytes de datos
         sent_bytes = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
         
         if (sent_bytes != (ssize_t)size) {
@@ -3289,13 +3268,13 @@ void manejar_read_page(int socket_cliente) {
     } else if (result != 0) {
         // ... manejo de error ...
     } else {
-        // ✅ ÉXITO - ENVIAR BLOQUE NORMAL (también corregir aquí)
+        // ÉXITO - ENVIAR BLOQUE NORMAL (también corregir aquí)
         log_info(logger, "Bloque %u de %s:%s leído exitosamente", pagina, filename, tag);
         
         // Enviar respuesta exitosa
         enviar_ok(socket_cliente);
         
-        // ✅ CORREGIR: Enviar tamaño CORRECTO
+        // Enviar tamaño CORRECTO
         uint32_t size = global_storage->block_size; // 16 bytes
         uint32_t size_network = htonl(size);
         
@@ -3308,7 +3287,7 @@ void manejar_read_page(int socket_cliente) {
             log_info(logger, "Tamaño del buffer enviado: %u bytes", size);
         }
         
-        // ✅ CORREGIR: Enviar exactamente 'size' bytes
+        // Enviar exactamente 'size' bytes
         bytes_sent = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
         
         if (bytes_sent != (ssize_t)size) {
@@ -3328,7 +3307,7 @@ void manejar_read_page(int socket_cliente) {
 }
 
 // TAG
-int storage_tag_file(storage_t* storage, const char* filename, const char* source_tag, const char* dest_tag) {
+int storage_tag_file(storage_t* storage, const char* filename, const char* source_tag, const char* dest_tag, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
@@ -3442,7 +3421,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
         }
         
         // 2. Reservar NUEVO bloque físico para destino
-        int dest_physical_block = reservar_bloque_libre(storage);
+        int dest_physical_block = reservar_bloque_libre(storage, query_id);
         if (dest_physical_block == -1) {
             log_error(logger, "TAG_FILE: No hay bloques libres para el bloque lógico %d", i);
             close(src_fd);
@@ -3480,7 +3459,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
             ssize_t bytes_written = write(dest_fd, buffer, bytes_read);
             if (bytes_written != bytes_read) {
                 log_error(logger, "TAG_FILE: Error copiando datos al bloque destino %d", dest_physical_block);
-                free_physical_block(storage, dest_physical_block);
+                free_physical_block(storage, dest_physical_block, query_id);
             } else {
                 // ÉXITO: Agregar el nuevo bloque a la lista destino
                 list_add(dest_blocks, (void*)(long)dest_physical_block);
@@ -3505,7 +3484,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
             }
         } else {
             log_error(logger, "TAG_FILE: Error leyendo bloque origen %d", source_physical_block);
-            free_physical_block(storage, dest_physical_block);
+            free_physical_block(storage, dest_physical_block, query_id);
         }
         
         free(buffer);
@@ -3588,7 +3567,7 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
     return 0;
 }
 
-void manejar_tag_file(int socket_cliente) {
+void manejar_tag_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando TAG_FILE");
     
     // Recibir origen (formato: filename:tag)
@@ -3665,7 +3644,7 @@ void manejar_tag_file(int socket_cliente) {
     }
     
     // Llamar a la función storage_tag_file
-    int result = storage_tag_file(global_storage, filename_origen, source_tag, dest_tag);
+    int result = storage_tag_file(global_storage, filename_origen, source_tag, dest_tag, query_id);
     
     // Liberar memoria
     free(filename_origen);
@@ -3677,19 +3656,19 @@ void manejar_tag_file(int socket_cliente) {
     
     // Enviar respuesta
     if (result == 0) {
+        logging_tag_creado(query_id, filename_origen, dest_tag);
+        
         enviar_ok(socket_cliente);
-        log_info(logger, "TAG_FILE completado exitosamente");
     } else {
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        log_error(logger, "TAG_FILE falló");
     }
 
     log_info(logger, "TAG_FILE - Procesamiento completamente finalizado");
 }
 
 // DELETE
-int storage_delete_tag(storage_t* storage, const char* filename, const char* tag) {
+int storage_delete_tag(storage_t* storage, const char* filename, const char* tag, uint32_t query_id) {
     pthread_mutex_lock(&storage->mutex);
     apply_operation_delay(storage);
     
@@ -3732,7 +3711,7 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
         bool referenced = false;
         
         if (!referenced && physical_block != 0) { // No liberar bloque 0 (sistema)
-            free_physical_block(storage, physical_block);
+            free_physical_block(storage, physical_block, query_id);
             log_debug(logger, "DELETE_TAG: Bloque físico %d liberado", physical_block);
         }
         
@@ -3806,7 +3785,7 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
     return 0;
 }
 
-void manejar_delete_file(int socket_cliente) {
+void manejar_delete_file(int socket_cliente, uint32_t query_id) {
     log_info(logger, "Manejando DELETE_FILE");
     
     // Recibir file_tag completo (formato: filename:tag)
@@ -3844,7 +3823,7 @@ void manejar_delete_file(int socket_cliente) {
     log_info(logger, "DELETE_FILE parseado: filename='%s', tag='%s'", filename, tag);
     
     // Llamar a la función storage_delete_tag
-    int result = storage_delete_tag(global_storage, filename, tag);
+    int result = storage_delete_tag(global_storage, filename, tag, query_id);
     
     // Liberar memoria
     free(filename);
@@ -3853,12 +3832,13 @@ void manejar_delete_file(int socket_cliente) {
     
     // Enviar respuesta
     if (result == 0) {
+        // ✅ AGREGAR LOG OBLIGATORIO
+        logging_tag_eliminado(query_id, filename, tag);
+        
         enviar_ok(socket_cliente);
-        log_info(logger, "DELETE_FILE completado exitosamente");
     } else {
         int error = htonl(OP_ERROR);
         send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
-        log_error(logger, "DELETE_FILE falló");
     }
 
     log_info(logger, "DELETE_FILE - Procesamiento completamente finalizado");
@@ -3918,4 +3898,89 @@ int main(int argc, char* argv[]) {
     pthread_mutex_destroy(&mutex_workers_storage);
     storage_destroy(global_storage);
     return 0;
+}
+
+
+//LOGS
+//1. LOG CONEXIÓN WORKER
+void logging_conexion_worker_storage(t_worker_storage* worker, int cantidad) {
+    log_info(logger, "##Se conecta el Worker %d - Cantidad de Workers: %d",
+             worker->worker_id, cantidad);
+}
+
+// 2. LOG DESCONEXIÓN WORKER
+void logging_desconexion_worker_storage(int worker_id, int cantidad) {
+    log_info(logger, "##Se desconecta el Worker %d - Cantidad de Workers: %d",
+             worker_id, cantidad);
+}
+
+// 3. LOG FILE CREADO 
+void logging_file_creado(uint32_t query_id, const char* filename, const char* tag) {
+    log_info(logger, "##%u - File Creado %s:%s", query_id, filename, tag);
+}
+
+// 4. LOG FILE TRUNCADO
+void logging_file_truncado(uint32_t query_id, const char* filename, const char* tag, size_t tamanio) {
+    log_info(logger, "##%u - File Truncado %s:%s - Tamaño: %zu", 
+             query_id, filename, tag, tamanio);
+}
+
+// 5. LOG TAG CREADO
+void logging_tag_creado(uint32_t query_id, const char* filename, const char* tag) {
+    log_info(logger, "##%u - Tag creado %s:%s", query_id, filename, tag);
+}
+
+// 6. LOG COMMIT TAG
+void logging_commit_tag(uint32_t query_id, const char* filename, const char* tag) {
+    log_info(logger, "##%u - Commit de File:Tag %s:%s", query_id, filename, tag);
+}
+
+// 7. LOG TAG ELIMINADO
+void logging_tag_eliminado(uint32_t query_id, const char* filename, const char* tag) {
+    log_info(logger, "##%u - Tag Eliminado %s:%s", query_id, filename, tag);
+}
+
+// 8. LOG BLOQUE LÓGICO LEÍDO
+void logging_bloque_logico_leido(uint32_t query_id, const char* filename, const char* tag, size_t bloque) {
+    log_info(logger, "##%u - Bloque Lógico Leído %s:%s - Número de Bloque: %zu",
+             query_id, filename, tag, bloque);
+}
+
+// 9. LOG BLOQUE LÓGICO ESCRITO
+void logging_bloque_logico_escrito(uint32_t query_id, const char* filename, const char* tag, size_t bloque) {
+    log_info(logger, "##%u - Bloque Lógico Escrito %s:%s - Número de Bloque: %zu",
+             query_id, filename, tag, bloque);
+}
+
+// 10. LOG BLOQUE FÍSICO RESERVADO
+void logging_bloque_fisico_reservado(uint32_t query_id, int bloque) {
+    log_info(logger, "##%u - Bloque Físico Reservado - Número de Bloque: %d",
+             query_id, bloque);
+}
+
+// 11. LOG BLOQUE FÍSICO LIBERADO
+void logging_bloque_fisico_liberado(uint32_t query_id, int bloque) {
+    log_info(logger, "##%u - Bloque Físico Liberado - Número de Bloque: %d",
+             query_id, bloque);
+}
+
+// 12. LOG HARD LINK AGREGADO
+void logging_hard_link_agregado(uint32_t query_id, const char* filename, const char* tag, 
+                                 size_t bloque_logico, int bloque_fisico) {
+    log_info(logger, "##%u - %s:%s Se agregó el hard link del bloque lógico %zu al bloque físico %d",
+             query_id, filename, tag, bloque_logico, bloque_fisico);
+}
+
+// 13. LOG HARD LINK ELIMINADO
+void logging_hard_link_eliminado(uint32_t query_id, const char* filename, const char* tag,
+                                  size_t bloque_logico, int bloque_fisico) {
+    log_info(logger, "##%u - %s:%s Se eliminó el hard link del bloque lógico %zu al bloque físico %d",
+             query_id, filename, tag, bloque_logico, bloque_fisico);
+}
+
+// 14. LOG DEDUPLICACIÓN
+void logging_deduplicacion_bloque(uint32_t query_id, const char* filename, const char* tag,
+                                   size_t bloque_logico, int bloque_actual, int bloque_nuevo) {
+    log_info(logger, "##%u - %s:%s Bloque Lógico %zu se reasigna de %d a %d",
+             query_id, filename, tag, bloque_logico, bloque_actual, bloque_nuevo);
 }

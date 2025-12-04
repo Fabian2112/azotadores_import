@@ -139,7 +139,7 @@ void enviar_finalizacion_a_query_control(int socket_qc, const char* motivo);
 
 void logging_conexion_query_control(t_query* query);
 void logging_conexion_worker(t_worker* worker);
-void logging_desconexion_query_control(int query_id, int prioridad);
+void logging_desconexion_query_control(t_query* query);
 void logging_desconexion_worker(t_worker* worker, int query_id);
 void logging_envio_query(t_query* query, int worker_id);
 void logging_desalojo_query(t_query* query, int worker_id, const char* motivo);

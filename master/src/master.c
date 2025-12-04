@@ -619,6 +619,7 @@ t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
     log_info(logger, "Query %d creada exitosamente - Path: '%s', Prioridad: %d, Total queries global: %d", 
              query->query_id, query->path_query, query->prioridad, total_queries_global);
     
+    logging_conexion_query_control(query);
     return query;
 }
 
@@ -1145,6 +1146,7 @@ void manejar_desconexion_query_control(int socket_qc) {
         if (query->socket_query_control == socket_qc) {
             log_info(logger, "Cancelando query %d por desconexión de Query Control", 
                      query->query_id);
+            logging_desconexion_query_control(query);
             cancelar_query(query);
         }
     }
@@ -1252,6 +1254,8 @@ void procesar_resultado_read(t_worker* worker) {
     uint32_t query_id_recibido;
     void* elem0 = list_get(elementos, 0);
     memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
+
+    logging_envio_lectura(query_id_recibido, worker->worker_id);
     
     // COPIAR FILE_TAG ANTES DE DESTRUIR LA LISTA
     char* file_tag_orig = (char*)list_get(elementos, 1);
@@ -1303,6 +1307,12 @@ void procesar_end_worker(t_worker* worker) {
     log_info(logger, "═══════════════════════════════════════════════");
     
     int query_id_finalizada = worker->query_actual;
+
+    // SI NO HAY QUERY ASIGNADA, SOLO INFORMAR Y SALIR
+    if (query_id_finalizada == -1) {
+        log_info(logger, "Worker %d envió END sin query activa - Ignorando", worker->worker_id);
+        return;  // ← SALIR SIN PROCESAR NI MOSTRAR ERROR
+    }
     
     // 1. LIBERAR WORKER INMEDIATAMENTE (ANTES de procesar query)
     worker->ocupado = false;
@@ -1316,6 +1326,8 @@ void procesar_end_worker(t_worker* worker) {
     if (query != NULL) {
         log_info(logger, "Query %d encontrada, finalizando por END", query->query_id);
         
+        logging_finalizacion_query(query->query_id, worker->worker_id);
+
         // Finalizar la query exitosamente
         finalizar_query(query, "Query finalizada con END");
         
@@ -1324,7 +1336,8 @@ void procesar_end_worker(t_worker* worker) {
         
         log_info(logger, "Query %d finalizada exitosamente", query->query_id);
     } else {
-        log_error(logger, "END recibido para query no encontrada: %d", query_id_finalizada);
+        log_warning(logger, "Query %d no encontrada al procesar END (ya finalizada anteriormente)", 
+                   query_id_finalizada);
     }
     
     int queries_ready = list_size(lista_queries_ready);
@@ -1428,19 +1441,15 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
                 list_add(lista_queries_ready, query);
                 log_info(logger, "Query %d reingresada a READY (total: %d queries)", 
                          query->query_id, list_size(lista_queries_ready));
-            } else {
-                log_warning(logger, "Query %d ya estaba en READY", query->query_id);
             }
-        } else {
-            log_error(logger, "No se encontró Query %d para reasignar", query_actual);
         }
         pthread_mutex_unlock(&mutex_queries);
-    } else {
-        log_info(logger, "Worker %d no tenía query asignada", worker->worker_id);
     }
     
     // Liberar worker_actual
     worker->query_actual = -1;
+
+    logging_desconexion_worker(worker, query_actual);
     
     // Contar workers activos restantes
     pthread_mutex_lock(&mutex_workers);
@@ -1736,8 +1745,8 @@ void logging_conexion_query_control(t_query* query) {
     int cantidad_workers = list_size(lista_workers);
     pthread_mutex_unlock(&mutex_workers);
     
-    log_info(logger, "## Query Control conectado | Query ID: %d | Prioridad: %d | Path: %s | Workers disponibles: %d",
-             query->query_id, query->prioridad, query->path_query, cantidad_workers);
+    log_info(logger, "## Se conecta un Query Control para ejecutar la Query %s con prioridad %d - Id asignado: %d. Nivel multiprocesamiento %d",
+             query->path_query, query->prioridad, query->query_id, cantidad_workers);
 }
 
 void logging_conexion_worker(t_worker* worker) {
@@ -1745,8 +1754,17 @@ void logging_conexion_worker(t_worker* worker) {
     int cantidad_workers = list_size(lista_workers);
     pthread_mutex_unlock(&mutex_workers);
     
-    log_info(logger, "## Worker conectado | Worker ID: %d | Total Workers: %d",
+    log_info(logger, "## Se conecta el Worker %d - Cantidad total de Workers: %d",
              worker->worker_id, cantidad_workers);
+}
+
+void logging_desconexion_query_control(t_query* query) {
+    pthread_mutex_lock(&mutex_workers);
+    int cantidad_workers = list_size(lista_workers);
+    pthread_mutex_unlock(&mutex_workers);
+    
+    log_info(logger, "## Se desconecta un Query Control. Se finaliza la Query %d con prioridad %d. Nivel multiprocesamiento %d",
+             query->query_id, query->prioridad, cantidad_workers);
 }
 
 void logging_desconexion_worker(t_worker* worker, int query_id) {
@@ -1755,11 +1773,11 @@ void logging_desconexion_worker(t_worker* worker, int query_id) {
     pthread_mutex_unlock(&mutex_workers);
     
     if (query_id != -1) {
-        log_warning(logger, "## Worker desconectado | Worker ID: %d | Query en ejecución: %d | Workers restantes: %d",
-                   worker->worker_id, query_id, cantidad_workers);
+        log_info(logger, "## Se desconecta el Worker %d - Se finaliza la Query %d - Cantidad total de Workers: %d",
+                 worker->worker_id, query_id, cantidad_workers);
     } else {
-        log_info(logger, "## Worker desconectado | Worker ID: %d | Workers restantes: %d",
-                worker->worker_id, cantidad_workers);
+        log_info(logger, "## Se desconecta el Worker %d - Cantidad total de Workers: %d",
+                 worker->worker_id, cantidad_workers);
     }
 }
 
@@ -1775,8 +1793,8 @@ void logging_envio_query(t_query* query, int worker_id) {
     printf("╚════════════════════════════════════════════════╝\n");
     printf("\n");
     
-    log_info(logger, "Planificación - Query %d asignada a Worker %d | Prioridad: %d | PC: %d",
-             query->query_id, worker_id, query->prioridad, query->pc);
+    log_info(logger, "## Se envía la Query %d (%d) al Worker %d",
+             query->query_id, query->prioridad, worker_id);
 }
 
 void logging_desalojo_query(t_query* query, int worker_id, const char* motivo) {
@@ -1793,23 +1811,23 @@ void logging_desalojo_query(t_query* query, int worker_id, const char* motivo) {
     printf("╚════════════════════════════════════════════════╝\n");
     printf("\n");
     
-    log_info(logger, "Desalojo - Query %d desalojada de Worker %d | Motivo: %s | PC guardado: %d",
-             query->query_id, worker_id, motivo, query->pc);
+    log_info(logger, "## Se desaloja la Query %d (%d) del Worker %d - Motivo: %s",
+             query->query_id, query->prioridad, worker_id, motivo);
 }
 
 void logging_finalizacion_query(int query_id, int worker_id) {
-    log_info(logger, "Finalización - Query %d completada en Worker %d",
+    log_info(logger, "## Se terminó la Query %d en el Worker %d",
              query_id, worker_id);
 }
 
 void logging_cambio_prioridad(int query_id, int prioridad_anterior, int prioridad_nueva) {
-    log_info(logger, "Aging - Query %d | Prioridad: %d -> %d",
+    log_info(logger, "## %d Cambio de prioridad: %d - %d",
              query_id, prioridad_anterior, prioridad_nueva);
 }
 
 void logging_envio_lectura(int query_id, int worker_id) {
-    log_debug(logger, "Lectura reenviada - Query %d desde Worker %d a Query Control",
-              query_id, worker_id);
+    log_info(logger, "## Se envía un mensaje de lectura de la Query %d en el Worker %d al Query Control",
+             query_id, worker_id);
 }
 
 
