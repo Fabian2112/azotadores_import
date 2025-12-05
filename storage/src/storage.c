@@ -764,9 +764,9 @@ int create_initial_file(storage_t* storage) {
     log_info(logger, "Bloque 0 reservado en bitmap");
 
     // 3. CALCULAR HASH Y AGREGAR AL ÍNDICE
-    // ✅ USAR zero_block que ya tiene el contenido en memoria (más eficiente)
+    // USAR zero_block que ya tiene el contenido en memoria (más eficiente)
     char* hash = crypto_md5((unsigned char*)zero_block, storage->block_size);
-    free(zero_block); // ✅ Liberar después de calcular hash
+    free(zero_block); // Liberar después de calcular hash
     
     if (!hash) {
         log_error(logger, "Error al calcular hash del bloque 0");
@@ -775,11 +775,11 @@ int create_initial_file(storage_t* storage) {
     
     log_info(logger, "Hash calculado del bloque 0: %s", hash);
     
-    // ✅ Agregar al diccionario (usando strdup para duplicar "block0000")
+    // Agregar al diccionario (usando strdup para duplicar "block0000")
     dictionary_put(storage->blocks_hash_index, hash, strdup("block0000"));
     log_info(logger, "Hash agregado al diccionario: %s -> block0000", hash);
 
-    // ✅ Guardar en archivo usando la función auxiliar
+    // Guardar en archivo usando la función auxiliar
     char hash_index_path[MAX_PATH_LENGTH * 2];
     written = snprintf(hash_index_path, sizeof(hash_index_path), 
                       "%s/blocks_hash_index.config", storage->root_path);
@@ -790,7 +790,7 @@ int create_initial_file(storage_t* storage) {
         return -1;
     }
     
-    // ✅ Usar la función auxiliar para guardar
+    // Usar la función auxiliar para guardar
     if (guardar_hash_index(storage->blocks_hash_index, hash_index_path) != 0) {
         log_error(logger, "Error al guardar blocks_hash_index.config");
         free(hash);
@@ -913,6 +913,8 @@ int create_initial_file(storage_t* storage) {
         log_error(logger, "Error al crear hard link: %s", strerror(errno));
         return -1;
     }
+
+    logging_hard_link_agregado(0, "initial_file", "BASE", 0, 0);
 
     // 7. VERIFICAR ESTRUCTURA COMPLETA
     log_info(logger, "Verificando estructura creada...");
@@ -1986,6 +1988,9 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
             log_error(logger, "TRUNCATE_FILE: Error al crear hard link: %s", strerror(errno));
             goto cleanup_error;
         }
+
+        logging_hard_link_agregado(query_id, filename, tag, i, physical_block);
+
     } 
 } else {
         // Reducir tamaño - liberar bloques sobrantes
@@ -2006,6 +2011,9 @@ int storage_truncate_file(storage_t* storage, const char* filename, const char* 
             // Eliminar bloque lógico
             char* logical_path = get_logical_block_path(storage, filename, tag, i);
             if (logical_path) {
+            
+                logging_hard_link_eliminado(query_id, filename, tag, i, physical_block);
+            
                 unlink(logical_path);
                 free(logical_path);
             }
@@ -2926,6 +2934,9 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
         int existing_block = find_block_by_hash(storage, current_hash);
         
         if (existing_block != -1 && existing_block != current_block) {
+            logging_deduplicacion_bloque(query_id, filename, tag, i, current_block, existing_block);
+    
+            
             log_info(logger, "COMMIT: Deduplicación - Bloque %d -> %d (hash: %s)", 
                      current_block, existing_block, current_hash);
         
@@ -2945,8 +2956,12 @@ int storage_commit_tag(storage_t* storage, const char* filename, const char* tag
             char* logical_path = get_logical_block_path(storage, filename, tag, i);
             
             if (physical_path && logical_path) {
+                logging_hard_link_eliminado(query_id, filename, tag, i, current_block);
+
                 unlink(logical_path); // Eliminar link anterior
                 link(physical_path, logical_path); // Crear nuevo link
+
+                logging_hard_link_agregado(query_id, filename, tag, i, existing_block);
             }
             
             free(physical_path);
@@ -3480,6 +3495,8 @@ int storage_tag_file(storage_t* storage, const char* filename, const char* sourc
                              dest_physical_block, strerror(errno));
                 } else {
                     log_debug(logger, "TAG_FILE: Creado hard link %s -> %s", dest_logical_path, dest_physical_path);
+
+                    logging_hard_link_agregado(query_id, filename, dest_tag, i, dest_physical_block);
                 }
             }
         } else {
@@ -3718,6 +3735,9 @@ int storage_delete_tag(storage_t* storage, const char* filename, const char* tag
         // Eliminar bloque lógico
         char* logical_path = get_logical_block_path(storage, filename, tag, i);
         if (logical_path) {
+
+            logging_hard_link_eliminado(query_id, filename, tag, i, physical_block);
+
             if (unlink(logical_path) == -1) {
                 log_warning(logger, "DELETE_TAG: Error al eliminar bloque lógico %s: %s", 
                            logical_path, strerror(errno));
