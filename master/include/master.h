@@ -87,6 +87,8 @@ void iniciar_servidor_master(void);
 void* atender_query_control(void* args);
 void* atender_worker(void* args);
 void* proceso_aging(void* args);
+void reordenar_lista_por_prioridad(void);
+void reordenar_lista_por_prioridad_safe(void);
 
 // ==================== PLANIFICACIÓN ====================
 

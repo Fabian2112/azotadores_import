@@ -18,72 +18,147 @@ bool sistema_activo = true;
 t_list* lista_todas_queries = NULL;  // Lista para todas las queries
 
 // FUNCIONES AUXILIARES
-void* proceso_aging(void* args) {
-    (void)args;  // no usado
-    log_info(logger, "Proceso de aging iniciado");
+
+int comparar_queries_por_prioridad(t_query* q1, t_query* q2) {
+    // En nuestro sistema, menor número = mayor prioridad
+    // Ejemplo: prioridad 1 > prioridad 3
     
+    if (q1->prioridad < q2->prioridad) {
+        // q1 tiene mayor prioridad (número más pequeño)
+        return -1;
+    } else if (q1->prioridad > q2->prioridad) {
+        // q1 tiene menor prioridad (número más grande)
+        return 1;
+    } else {
+        // Misma prioridad - podrías desempatar por tiempo de llegada (query_id)
+        // Menor query_id llegó primero (generalmente)
+        if (q1->query_id < q2->query_id) {
+            return -1;
+        } else if (q1->query_id > q2->query_id) {
+            return 1;
+        }
+        return 0;
+    }
+}
+
+
+void reordenar_lista_por_prioridad_safe(void) {
+    // Verificar si estamos usando PRIORIDADES
+    if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") != 0) {
+        log_debug(logger, "No se reordena - algoritmo actual: %s", 
+                 config_global->algoritmo_planificacion);
+        return;
+    }
+    
+    log_info(logger, "Reordenando lista de queries por prioridad...");
+    
+    // Crear lista temporal ordenada
+    t_list* lista_temporal = list_create();
+    
+    // 1. Copiar todas las queries READY a lista temporal
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        if (q->estado == QUERY_READY) {
+            list_add(lista_temporal, q);
+        }
+    }
+    
+    // 2. Ordenar lista temporal por prioridad (menor número = mayor prioridad)
+    list_sort(lista_temporal, (void*)comparar_queries_por_prioridad);
+    
+    // 3. Reemplazar la lista original con la ordenada
+    list_clean(lista_queries_ready);
+    
+    for (int i = 0; i < list_size(lista_temporal); i++) {
+        t_query* q = list_get(lista_temporal, i);
+        list_add(lista_queries_ready, q);
+    }
+    
+    list_destroy(lista_temporal);
+    
+    // 4. Debug: mostrar orden resultante
+    log_info(logger, "=== ORDEN DESPUÉS DE REORDENAMIENTO (PRIORIDADES) ===");
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        log_info(logger, "[%d] Query %d - Prioridad: %d", i, q->query_id, q->prioridad);
+    }
+}
+
+
+
+
+
+void* proceso_aging(void* args) {
+    (void)args;
+    log_info(logger, "Proceso de aging iniciado");
+
     while (sistema_activo) {
-        usleep(config_global->tiempo_aging * 1000); // Convertir ms a microsegundos
-        
+        usleep(config_global->tiempo_aging * 1000);
+
+        // ⚠️ IMPORTANTE: Aging solo para PRIORIDADES
+        if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") != 0) {
+            log_debug(logger, "Aging no aplicable - algoritmo FIFO activo");
+            usleep(1000000); // Esperar 1 segundo antes de revisar nuevamente
+            continue;
+        }
+
         pthread_mutex_lock(&mutex_queries);
 
         bool hubo_cambios = false;
         int cantidad_queries_ready = 0;
-        
-        // Incrementar ciclos y aplicar aging a queries en READY
+
+        // Solo aplicar aging en modo PRIORIDADES
         for (int i = 0; i < list_size(lista_queries_ready); i++) {
             t_query* query = list_get(lista_queries_ready, i);
-            
+
             if (query->estado == QUERY_READY) {
                 cantidad_queries_ready++;
-                
-                // Incrementar contador de ciclos
                 query->ciclos_en_ready++;
-                
-                // Solo aplicar aging si tiene prioridad > 0
-                if (query->prioridad > 0) {
-                    // Aplicar aging cada ciclo (reducir en 1)
-                    if (query->ciclos_en_ready >= 1) {
-                        int prioridad_anterior = query->prioridad;
-                        int nueva_prioridad = query->prioridad - 1;
+
+                if (query->prioridad > 0 && query->ciclos_en_ready >= 1) {
+                    int prioridad_anterior = query->prioridad;
+                    int nueva_prioridad = query->prioridad - 1;
+
+                    if (nueva_prioridad < 0) nueva_prioridad = 0;
+
+                    // Solo actualizar si cambia
+                    if (nueva_prioridad != prioridad_anterior) {
+                        query->prioridad = nueva_prioridad;
+                        query->ciclos_en_ready = 0;
                         
-                        if (nueva_prioridad < 0) {
-                            nueva_prioridad = 0;  // No puede ser menor que 0
-                        }
-                        
-                        actualizar_prioridad_query(query, nueva_prioridad);
-                        query->ciclos_en_ready = 0; // Reiniciar contador
-                        
+                        logging_cambio_prioridad(query->query_id, prioridad_anterior, nueva_prioridad);
                         hubo_cambios = true;
                         
                         log_info(logger, "┌────────────────────────────────────────┐");
-                        log_info(logger, "│         AGING APLICADO                 │");
+                        log_info(logger, "│         AGING APLICADO (PRIO)          │");
                         log_info(logger, "├────────────────────────────────────────┤");
                         log_info(logger, "│ Query ID:  %-27d │", query->query_id);
                         log_info(logger, "│ Prioridad: %d -> %-21d │", prioridad_anterior, nueva_prioridad);
                         log_info(logger, "└────────────────────────────────────────┘");
                     }
-                } else {
-                    log_debug(logger, "Query %d ya tiene prioridad 0 (máxima)", query->query_id);
                 }
             }
         }
+
+        // Reordenar si hubo cambios (solo en PRIORIDADES)
+        if (hubo_cambios) {
+            reordenar_lista_por_prioridad_safe();
+            log_info(logger, "Aging: Replanificando por cambios de prioridad...");
+        }
         
         pthread_mutex_unlock(&mutex_queries);
-        
-        // Replanificar solo si hubo cambios de prioridad
+
         if (hubo_cambios) {
-            log_info(logger, "Aging: Replanificando por cambios de prioridad...");
             planificar_siguiente_query();
         } else if (cantidad_queries_ready > 0) {
-            log_debug(logger, "Aging: %d queries en READY pero sin cambios de prioridad", 
-                     cantidad_queries_ready);
+            log_debug(logger, "Aging: %d queries en READY sin cambios", cantidad_queries_ready);
         }
     }
-    
+
     log_info(logger, "Proceso de aging finalizado");
     return NULL;
 }
+
 
 t_query* obtener_query_mayor_prioridad(void) {
     if (list_is_empty(lista_queries_ready)) {
@@ -113,11 +188,70 @@ t_query* obtener_query_mayor_prioridad(void) {
     return query_mayor;
 }
 
-void actualizar_prioridad_query(t_query* query, int nueva_prioridad) {
-    int prioridad_anterior = query->prioridad;
-    query->prioridad = nueva_prioridad;
+void reordenar_lista_por_prioridad(void) {
+    pthread_mutex_lock(&mutex_queries);
     
-    logging_cambio_prioridad(query->query_id, prioridad_anterior, nueva_prioridad);
+    // Crear lista temporal ordenada
+    t_list* lista_temporal = list_create();
+    
+    // Copiar todas las queries de READY a la lista temporal
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        list_add(lista_temporal, q);
+    }
+    
+    // Limpiar la lista original
+    list_clean(lista_queries_ready);
+    
+    // Insertar ordenadamente por prioridad
+    for (int i = 0; i < list_size(lista_temporal); i++) {
+        t_query* q = list_get(lista_temporal, i);
+        
+        int posicion = 0;
+        bool insertado = false;
+        
+        // Buscar posición correcta en la lista original
+        for (int j = 0; j < list_size(lista_queries_ready); j++) {
+            t_query* q_existente = list_get(lista_queries_ready, j);
+            
+            if (q->prioridad < q_existente->prioridad) {
+                list_add_in_index(lista_queries_ready, posicion, q);
+                insertado = true;
+                break;
+            }
+            posicion++;
+        }
+        
+        if (!insertado) {
+            list_add(lista_queries_ready, q);
+        }
+    }
+    
+    list_destroy(lista_temporal);
+    pthread_mutex_unlock(&mutex_queries);
+    
+    log_info(logger, "Lista de queries READY reordenada por prioridad");
+}
+
+void actualizar_prioridad_query(t_query* query, int nueva_prioridad) {
+    // Solo aplicar cambios si estamos en modo PRIORIDADES
+    if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") != 0) {
+        log_debug(logger, "No se actualiza prioridad - algoritmo FIFO activo");
+        return;
+    }
+    
+    int prioridad_anterior = query->prioridad;
+    
+    // Solo actualizar si realmente cambia
+    if (nueva_prioridad != prioridad_anterior) {
+        query->prioridad = nueva_prioridad;
+        logging_cambio_prioridad(query->query_id, prioridad_anterior, nueva_prioridad);
+        
+        // Solo reordenar si la query está en READY y estamos en PRIORIDADES
+        if (query->estado == QUERY_READY) {
+            reordenar_lista_por_prioridad_safe();
+        }
+    }
 }
 
 void desalojar_query_de_worker(t_worker* worker, const char* motivo) {
@@ -625,47 +759,48 @@ t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
 
 void agregar_query_a_ready(t_query* query) {
     log_info(logger, "📥 AGREGAR_QUERY_A_READY - Iniciando para Query %d", query->query_id);
-    
+
     pthread_mutex_lock(&mutex_queries);
     log_info(logger, "   - Mutex queries adquirido en agregar_query_a_ready");
+
+    query->ciclos_en_ready = 0;
     
-    // Verificar estado actual de la lista
-    int queries_antes = list_size(lista_queries_ready);
-    log_info(logger, "   - Queries en READY antes: %d", queries_antes);
-    
-    // Verificar que la query no esté ya en la lista
-    bool ya_existe = false;
-    for (int i = 0; i < list_size(lista_queries_ready); i++) {
-        t_query* q = list_get(lista_queries_ready, i);
-        if (q->query_id == query->query_id) {
-            ya_existe = true;
-            break;
+    // VERIFICAR ALGORITMO DE PLANIFICACIÓN
+    if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
+        // ✅ PARA PRIORIDADES: Insertar ordenadamente
+        int posicion = 0;
+        bool insertado = false;
+        
+        // Buscar posición correcta por prioridad
+        for (int i = 0; i < list_size(lista_queries_ready); i++) {
+            t_query* q = list_get(lista_queries_ready, i);
+            
+            // Menor número = mayor prioridad
+            if (query->prioridad < q->prioridad) {
+                list_add_in_index(lista_queries_ready, posicion, query);
+                insertado = true;
+                log_info(logger, "   - Query %d insertada en posición %d (prioridad %d < %d)",
+                         query->query_id, posicion, query->prioridad, q->prioridad);
+                break;
+            }
+            posicion++;
         }
-    }
-    
-    if (ya_existe) {
-        log_warning(logger, "   - Query %d ya está en lista_queries_ready", query->query_id);
+        
+        if (!insertado) {
+            list_add(lista_queries_ready, query);
+            log_info(logger, "   - Query %d agregada al final (prioridad %d)",
+                     query->query_id, query->prioridad);
+        }
     } else {
-        query->ciclos_en_ready = 0;
+        // ✅ PARA FIFO: Solo agregar al final (orden de llegada)
         list_add(lista_queries_ready, query);
-        log_info(logger, "   - Query agregada a lista_queries_ready");
-    }
-    
-    // Verificar que se agregó
-    int queries_despues = list_size(lista_queries_ready);
-    log_info(logger, "   - Queries en READY después: %d", queries_despues);
-    
-    if (queries_despues > queries_antes) {
-        log_info(logger, "Query %d agregada exitosamente a READY", query->query_id);
-    } else {
-        log_error(logger, "Query %d NO se agregó a READY", query->query_id);
+        log_info(logger, "   - Query %d agregada al final (FIFO - prioridad ignorada: %d)",
+                 query->query_id, query->prioridad);
     }
     
     pthread_mutex_unlock(&mutex_queries);
     log_info(logger, "   - Mutex queries liberado en agregar_query_a_ready");
-    
-    // Asegurar que se llama a planificación
-    log_info(logger, "Llamando a planificar_siguiente_query...");
+
     planificar_siguiente_query();
 }
 
@@ -707,6 +842,20 @@ void enviar_query_a_worker_sin_lock(t_query* query, t_worker* worker) {
     logging_envio_query(query, worker->worker_id);
     
     log_info(logger, "Query %d enviada exitosamente al Worker %d", query->query_id, worker->worker_id);
+}
+
+void debug_mostrar_orden_queries(void) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    log_info(logger, "=== ORDEN ACTUAL DE QUERIES READY ===");
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        log_info(logger, "[%d] Query %d - Prioridad: %d - Estado: %d", 
+                 i, q->query_id, q->prioridad, q->estado);
+    }
+    log_info(logger, "=== FIN ORDEN ===");
+    
+    pthread_mutex_unlock(&mutex_queries);
 }
 
 void planificar_siguiente_query(void) {
@@ -768,31 +917,33 @@ void planificar_siguiente_query(void) {
                 query_a_ejecutar = list_get(lista_queries_ready, 0);
                 list_remove(lista_queries_ready, 0);
                 log_info(logger, "📝 FIFO - Query seleccionada: %d", query_a_ejecutar->query_id);
-            }
-            
-            // Obtener primer worker CONECTADO y libre
-            for (int i = 0; i < workers_total; i++) {
-                t_worker* w = list_get(lista_workers, i);
-                if (w->conectado && !w->ocupado) {
-                    worker_asignado = w;
-                    break;
+
+                // Usar la misma función que PRIORIDADES para obtener worker
+                worker_asignado = obtener_worker_libre();
+                
+                if (worker_asignado == NULL) {
+                    log_error(logger, "❌ FIFO: No hay workers libres para Query %d", 
+                            query_a_ejecutar->query_id);
                 }
             }
         } 
         else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
-            query_a_ejecutar = obtener_query_mayor_prioridad();
-            if (query_a_ejecutar != NULL) {
-                log_info(logger, "📝 PRIORIDADES - Query: %d (prioridad: %d)", 
-                        query_a_ejecutar->query_id, query_a_ejecutar->prioridad);
-                
-                worker_asignado = seleccionar_worker_prioridades(query_a_ejecutar);
-                
-                if (worker_asignado == NULL) {
-                    log_info(logger, "No hay worker disponible para Query %d", 
-                            query_a_ejecutar->query_id);
-                    list_add(lista_queries_ready, query_a_ejecutar);
-                    break;
-                }
+            if (!list_is_empty(lista_queries_ready)) {
+            // PRIORIDADES: Tomar el PRIMER elemento (mayor prioridad)
+            // La lista ya está ordenada por prioridad
+            query_a_ejecutar = list_get(lista_queries_ready, 0);
+            list_remove(lista_queries_ready, 0);
+            
+            log_info(logger, "📝 PRIORIDADES - Query: %d (prioridad: %d)", 
+                    query_a_ejecutar->query_id, query_a_ejecutar->prioridad);
+            
+            // Debug: mostrar orden actual para PRIORIDADES
+            log_info(logger, "=== ORDEN ACTUAL PRIORIDADES ===");
+            for (int i = 0; i < list_size(lista_queries_ready); i++) {
+                t_query* q = list_get(lista_queries_ready, i);
+                log_info(logger, "[%d] Query %d - Prioridad: %d", 
+                        i, q->query_id, q->prioridad);
+            }
             }
         }
         
@@ -1053,76 +1204,121 @@ void* atender_worker(void* args) {
 
 t_worker* obtener_worker_libre(void) {
     log_info(logger, "🔍 Buscando worker libre...");
-    
+
     for (int i = 0; i < list_size(lista_workers); i++) {
         t_worker* worker = list_get(lista_workers, i);
-        
+
+        log_info(logger, "   - Worker %d: ocupado=%d, conectado=%d, socket=%d", 
+                 worker->worker_id, worker->ocupado, worker->conectado, worker->socket_worker);
+
         if (!worker->ocupado && worker->conectado) {
-            log_info(logger, "Worker %d encontrado (libre y conectado)", worker->worker_id);
-            
-            // MARCAR COMO OCUPADO INMEDIATAMENTE para evitar que otro hilo lo tome
+            log_info(logger, "✅ Worker %d encontrado (libre y conectado)", worker->worker_id);
+
+            // MARCAR COMO OCUPADO INMEDIATAMENTE
             worker->ocupado = true;
             worker->query_actual = -2; // Estado temporal
-            
+
             return worker;
-        } else {
-            log_debug(logger, "Worker %d no disponible (ocupado=%d, conectado=%d)", 
-                     worker->worker_id, worker->ocupado, worker->conectado);
         }
     }
-    
+
     log_info(logger, "❌ No se encontraron workers libres");
     return NULL;
 }
 
+
 t_worker* seleccionar_worker_prioridades(t_query* query_nueva) {
-    t_worker* worker_libre = obtener_worker_libre();
+    log_info(logger, "🔍 seleccionar_worker_prioridades para Query %d (prioridad: %d)", 
+             query_nueva->query_id, query_nueva->prioridad);
     
+    // 1. Primero intentar obtener worker libre
+    t_worker* worker_libre = obtener_worker_libre();
+
     if (worker_libre != NULL) {
+        log_info(logger, "✅ Worker %d libre encontrado para Query %d", 
+                 worker_libre->worker_id, query_nueva->query_id);
         return worker_libre;
     }
+
+    log_info(logger, "⚠️ No hay workers libres, buscando worker con menor prioridad...");
     
-    // No hay workers libres, buscar uno con menor prioridad
+    // 2. No hay workers libres, buscar uno con menor prioridad
     t_worker* worker_menor_prioridad = obtener_worker_con_menor_prioridad();
-    
+
     if (worker_menor_prioridad != NULL) {
-        t_query* query_actual = buscar_query_por_id(worker_menor_prioridad->query_actual);
+        log_info(logger, "Worker con menor prioridad: Worker %d", 
+                 worker_menor_prioridad->worker_id);
         
-        if (query_actual != NULL && query_nueva->prioridad < query_actual->prioridad) {
-            // Desalojar query actual
-            desalojar_query_de_worker(worker_menor_prioridad, "PRIORIDAD");
-            return worker_menor_prioridad;
+        t_query* query_actual = buscar_query_por_id(worker_menor_prioridad->query_actual);
+
+        if (query_actual != NULL) {
+            log_info(logger, "   - Query actual en worker: %d (prioridad: %d)", 
+                     query_actual->query_id, query_actual->prioridad);
+            log_info(logger, "   - Comparación: nueva prioridad %d < actual prioridad %d? %s", 
+                     query_nueva->prioridad, query_actual->prioridad,
+                     query_nueva->prioridad < query_actual->prioridad ? "SÍ" : "NO");
+            
+            if (query_nueva->prioridad < query_actual->prioridad) {
+                // Desalojar query actual (tiene menor prioridad)
+                log_info(logger, "✅ Desalojando Query %d para asignar Query %d (mayor prioridad)",
+                         query_actual->query_id, query_nueva->query_id);
+                desalojar_query_de_worker(worker_menor_prioridad, "PRIORIDAD");
+                return worker_menor_prioridad;
+            } else {
+                log_info(logger, "❌ Query %d no tiene prioridad suficiente para desalojar Query %d",
+                         query_nueva->query_id, query_actual->query_id);
+            }
+        } else {
+            log_error(logger, "❌ No se encontró query actual del Worker %d", 
+                     worker_menor_prioridad->worker_id);
         }
+    } else {
+        log_info(logger, "❌ No se encontró worker con menor prioridad");
     }
-    
+
+    log_error(logger, "❌ No se pudo asignar worker para Query %d", query_nueva->query_id);
     return NULL;
 }
 
 t_worker* obtener_worker_con_menor_prioridad(void) {
     t_worker* worker_menor = NULL;
     int menor_prioridad = -1;  // Buscar el MAYOR número (menor prioridad)
+
+    log_info(logger, "🔍 Buscando worker con menor prioridad...");
     
     for (int i = 0; i < list_size(lista_workers); i++) {
         t_worker* worker = list_get(lista_workers, i);
-        
+
+        log_info(logger, "   - Worker %d: ocupado=%d, conectado=%d, query_actual=%d", 
+                 worker->worker_id, worker->ocupado, worker->conectado, worker->query_actual);
+
         if (worker->ocupado && worker->conectado) {
             t_query* query = buscar_query_por_id(worker->query_actual);
-            
+
             if (query != NULL) {
+                log_info(logger, "     Query %d en worker: prioridad=%d", 
+                         query->query_id, query->prioridad);
+                
                 // Buscar la query con MAYOR número (menor prioridad)
                 if (menor_prioridad == -1 || query->prioridad > menor_prioridad) {
                     menor_prioridad = query->prioridad;
                     worker_menor = worker;
+                    log_info(logger, "     ↳ Nuevo worker con menor prioridad: Worker %d (prioridad: %d)", 
+                             worker_menor->worker_id, menor_prioridad);
                 }
+            } else {
+                log_warning(logger, "     No se encontró query para Worker %d", worker->worker_id);
             }
         }
     }
-    
+
     if (worker_menor != NULL) {
-        log_debug(logger, "Worker con menor prioridad: Worker %d (prioridad: %d)", 
+        log_info(logger, "✅ Worker con menor prioridad: Worker %d (prioridad: %d)", 
                  worker_menor->worker_id, menor_prioridad);
+    } else {
+        log_info(logger, "❌ No se encontró worker ocupado");
     }
-    
+
     return worker_menor;
 }
 
