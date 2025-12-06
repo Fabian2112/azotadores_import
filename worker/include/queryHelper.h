@@ -28,4 +28,6 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc);
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket);
 bool ejecutar_END(uint32_t id);
 
+extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
+extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
 #endif

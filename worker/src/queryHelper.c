@@ -1,8 +1,7 @@
 #include "queryHelper.h"
 #include "memoryHelper.h"
 
-// ANALIZAR
-#include "memoryHelper.c"
+
 
 // CONSTANTES
 #define FILES_DIR "files"
@@ -18,8 +17,6 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag);
 static bool ejecutar_DELETE(uint32_t id, char* file_tag);
 
 static t_query_instruccion instruccion_from_string(const char* str);
-extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
-extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
 uint32_t current_pc = 0;
 
@@ -401,108 +398,108 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     return resultado;
 }
 
-static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido) {
+static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido)
+{
     uint32_t offset = (uint32_t)atoi(direccion_str);
-    uint32_t size = strlen(contenido);
+    uint32_t size_total = strlen(contenido);
 
-    log_info(logger, "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'", 
-             id, file_tag, offset, size, contenido);
+    log_info(logger,
+        "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'",
+        id, file_tag, offset, size_total, contenido);
 
-    // Parsear filename:tag
     char* filename;
     char* tag;
     parse_file_tag(file_tag, &filename, &tag);
 
-    // INTENTAR HACER EL WRITE EN MEMORIA INTERNA
-    uint32_t pagina = offset / memoria->tam_pagina;
-    uint32_t offset_pag = offset % memoria->tam_pagina;
+    uint32_t pagina_actual  = offset / memoria->tam_pagina;
+    uint32_t offset_pag     = offset % memoria->tam_pagina;
 
-    log_info(logger, "WRITE → página=%u offset_pag=%u", pagina, offset_pag);
+    uint32_t bytes_restantes = size_total;
+    const char* ptr_contenido = contenido;
 
-    void* marco_ptr = memory_leer(file_tag, pagina);
-    if (marco_ptr != NULL){
-        if (offset_pag + size > memoria->tam_pagina) {
-            log_warning(logger, "WRITE interno supera límite de página: escritura truncada");
-            size = memoria->tam_pagina - offset_pag;
+    log_info(logger, "WRITE multipágina → pag_inicio=%u offset_pag=%u size_total=%u",
+             pagina_actual, offset_pag, size_total);
+
+    while (bytes_restantes > 0)
+    {
+        uint32_t pag = pagina_actual;
+
+        // ===========================================
+        //      CARGAR O SOLICITAR LA PÁGINA
+        // ===========================================
+        void* marco_ptr = memory_leer(file_tag, pag);
+
+        if (marco_ptr == NULL)
+        {
+            log_warning(logger,
+                "WRITE: PAGE FAULT no resuelto en pag=%u → solicitando a Storage", pag);
+
+            t_buffer* buffer = storage_solicitar_pagina(file_tag, pag);
+            memory_cargar_pagina(file_tag, pag, buffer);
+
+            if (buffer) {
+                free(buffer->stream);
+                free(buffer);
+            }
+
+            marco_ptr = memory_leer(file_tag, pag);
+            if (marco_ptr == NULL) {
+                log_error(logger,
+                    "WRITE: No se pudo cargar la página %u del archivo %s", pag, file_tag);
+                free(filename);
+                free(tag);
+                return false; // Falla crítica
+            }
         }
 
-        memcpy((char*)marco_ptr + offset_pag, contenido, size);
+        // ===========================================
+        //      CALCULAR BYTES DISPONIBLES
+        // ===========================================
+        uint32_t bytes_disponibles = memoria->tam_pagina - offset_pag;
+        uint32_t bytes_a_escribir =
+            (bytes_restantes < bytes_disponibles) ? bytes_restantes : bytes_disponibles;
 
-        // Marcar como modificada
-        t_pagina* p = memory_buscar_pagina(file_tag, pagina);
+        log_info(logger,
+            "WRITE página %u → offset_pag=%u | bytes=%u (restan=%u)",
+            pag, offset_pag, bytes_a_escribir, bytes_restantes - bytes_a_escribir);
+
+        // ===========================================
+        //      ESCRIBIR EN LA PÁGINA
+        // ===========================================
+        memcpy((char*)marco_ptr + offset_pag, ptr_contenido, bytes_a_escribir);
+
+        // Marcar página como modificada
+        t_pagina* p = memory_buscar_pagina(file_tag, pag);
         p->modificada = true;
         p->usada = true;
         p->last_used = memory_timestamp();
 
         uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
-        log_info(logger, "Query %u: Acción: ESCRIBIR - Dirección Física: %u - Valor: '%s'", id, direccion_fisica, contenido);
 
-        free(filename);
-        free(tag);
-        return true;
-    }
+        log_info(logger,
+            "Query %u: ESCRIBIR - Página=%u Marco=%u Dir.Fisica=%u Bytes=%u",
+            id, p->nro_pagina, p->marco, direccion_fisica, bytes_a_escribir);
 
-    log_warning(logger, "WRITE no pudo realizarse en Memoria Interna → fallback a Storage");
+        // ===========================================
+        //      AVANZAR AL SIGUIENTE FRAGMENTO
+        // ===========================================
+        bytes_restantes -= bytes_a_escribir;
+        ptr_contenido   += bytes_a_escribir;
 
-    // ENVIAR PC
-    enviar_pc_a_storage(current_pc, socket_storage);
-
-    // Enviar código de operación WRITE
-    int cod_op_write = htonl(OP_WRITE);
-    if (send(socket_storage, &cod_op_write, sizeof(int), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error al enviar OP_WRITE");
-        free(filename); free(tag);
-        return false; // Error crítico
-    }
-
-    // Enviar filename
-    enviar_string_storage(filename, socket_storage);
-
-    // Enviar tag
-    enviar_string_storage(tag, socket_storage);
-
-    // Enviar offset (uint32_t)
-    uint32_t offset_net = htonl(offset);
-    if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error al enviar offset");
-        free(filename); free(tag);
-        return false; // Error crítico
-    }
-
-    // Enviar tamaño real del contenido
-    uint32_t size_net = htonl(size);
-    if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error al enviar size");
-        free(filename); free(tag);
-        return false; // Error crítico
-    }
-
-    // Enviar los datos (solo size bytes, no un bloque completo)
-    if (send(socket_storage, contenido, size, MSG_NOSIGNAL) != (ssize_t)size) {
-        log_error(logger, "Error al enviar datos de WRITE");
-        free(filename); free(tag);
-        return false; // Error crítico
-    }
-
-    // Esperar respuesta
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
-
-    if (!resultado) {
-        // DIFERENCIAR TIPOS DE ERROR
-        log_warning(logger, "WRITE no ejecutado en %s:%s (posiblemente COMMITTED)", filename, tag);
-        // NO ENVIAR ERROR AL MASTER - CONTINUAR EJECUCIÓN
-        // NO llamar a enviar_error_a_master aquí
-    } else {
-        log_info(logger, "WRITE Storage %s:%s exitoso", filename, tag);
+        pagina_actual++;
+        offset_pag = 0; // Para las siguientes páginas, empieza siempre en 0
     }
 
     free(filename);
     free(tag);
-    
-    // SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
-    // Incluso si el WRITE falló, continuamos con las siguientes instrucciones
+
+    log_info(logger,
+        "WRITE %s COMPLETO en Memoria Interna (%u bytes totales escritos)",
+        file_tag, size_total);
+
     return true;
 }
+
 
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
     uint32_t direccion = (uint32_t)atoi(direccion_str);
@@ -530,7 +527,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 
         // Validar límites
         if (offset_pag + size_solicitado > memoria->tam_pagina) {
-            log_warning(logger,
+            log_info(logger,
                 "READ interno supera límite de página: truncando lectura");
             size_solicitado = memoria->tam_pagina - offset_pag;
         }
@@ -572,7 +569,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     if (!buffer_completo) {
         log_error(logger, "Error al allocar buffer para READ");
         // NO ES CRÍTICO - CONTINUAR QUERY
-        log_warning(logger, "## Query %u: READ falló por falta de memoria, continuando query", id);
+        log_info(logger, "## Query %u: READ falló por falta de memoria, continuando query", id);
         return true;
     }
     memset(buffer_completo, 0, size_solicitado + 1);
@@ -659,7 +656,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
             free(bloque_buffer->stream);
             free(bloque_buffer);
             // NO ES CRÍTICO - CONTINUAR QUERY
-            log_warning(logger, "## Query %u: Offset fuera de rango en READ, continuando query", id);
+            log_info(logger, "## Query %u: Offset fuera de rango en READ, continuando query", id);
             lectura_exitosa = false;
             break;
         }
@@ -694,7 +691,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     // MANEJAR RESULTADO DE LA LECTURA
     if (lectura_exitosa && total_bytes_leidos > 0) {
         if (total_bytes_leidos < size_solicitado) {
-            log_warning(logger, "READ incompleto: solicitados=%u, leídos=%u", 
+            log_info(logger, "READ incompleto: solicitados=%u, leídos=%u", 
                        size_solicitado, total_bytes_leidos);
         } else {
             log_info(logger, "READ completado exitosamente: %u bytes leídos", total_bytes_leidos);

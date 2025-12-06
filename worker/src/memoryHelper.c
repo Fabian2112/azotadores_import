@@ -1,7 +1,11 @@
 #include "memoryHelper.h"
+#include "queryHelper.h"
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 extern t_log* logger;
-static t_memoria_interna* memoria = NULL;
+t_memoria_interna* memoria = NULL;
 
 // FUNCIONES DE INICIALIZACIÓN Y DESTRUCCIÓN
 void memory_init(uint32_t tam_memoria, uint32_t tam_pagina, uint32_t retardo, const char* algoritmo) {
@@ -494,4 +498,141 @@ void memory_liberar_archivo(const char* file_tag) {
     free(tabla);
 
     log_info(logger, "✓ Liberadas %d páginas de %s", liberadas, file_tag);
+}
+
+t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina)
+{
+    if (socket_storage < 0) {
+        log_error(logger, "storage_solicitar_pagina: Storage no conectado");
+        return NULL;
+    }
+
+    log_info(logger, "Solicitando página %s:%u al Storage", file_tag, nro_pagina);
+
+    // 1) Enviar OP_READ
+    int cod_op = htonl(OP_READ);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando OP_READ al Storage");
+        return NULL;
+    }
+
+    // 2) Enviar file_tag
+    uint32_t len_tag = strlen(file_tag) + 1;
+    uint32_t len_tag_net = htonl(len_tag);
+
+    if (send(socket_storage, &len_tag_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, file_tag, len_tag, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando file_tag al Storage");
+        return NULL;
+    }
+
+    // 3) Enviar número de página
+    uint32_t pagina_net = htonl(nro_pagina);
+    if (send(socket_storage, &pagina_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando número de página al Storage");
+        return NULL;
+    }
+
+    // 4) Recibir la página usando la función ya existente
+    t_buffer* buffer = recibir_pagina_storage(logger, socket_storage);
+    if (!buffer) {
+        log_error(logger, "Storage devolvió NULL para %s:%u", file_tag, nro_pagina);
+        return NULL;
+    }
+
+    log_info(logger, "Página recibida desde Storage: %s:%u (%u bytes)",
+             file_tag, nro_pagina, buffer->size);
+
+    return buffer;
+}
+
+bool storage_escribir_pagina(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size)
+{
+    if (socket_storage < 0) {
+        log_error(logger, "storage_escribir_pagina: sin conexión a Storage");
+        return false;
+    }
+
+    // Parsear file_tag => filename, tag
+    char* filename;
+    char* tag;
+
+    char* copia = strdup(file_tag);
+    char* sep = strchr(copia, ':');
+
+    if (sep) {
+        *sep = '\0';
+        filename = strdup(copia);
+        tag = strdup(sep + 1);
+    } else {
+        filename = strdup(copia);
+        tag = strdup("BASE");
+    }
+    free(copia);
+
+    log_info(logger, "Enviando OP_WRITE para %s:%s (pag=%u)", filename, tag, nro_pagina);
+
+    // 1) Enviar OP_WRITE
+    int op = htonl(OP_WRITE);
+    if (send(socket_storage, &op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando OP_WRITE");
+        goto error;
+    }
+
+    // 2) Enviar filename
+    uint32_t len_fn = strlen(filename) + 1;
+    uint32_t len_fn_net = htonl(len_fn);
+
+    if (send(socket_storage, &len_fn_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, filename, len_fn, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando filename");
+        goto error;
+    }
+
+    // 3) Enviar tag
+    uint32_t len_tag = strlen(tag) + 1;
+    uint32_t len_tag_net = htonl(len_tag);
+
+    if (send(socket_storage, &len_tag_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, tag, len_tag, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando tag");
+        goto error;
+    }
+
+    // 4) Enviar nro_pagina
+    uint32_t pagina_net = htonl(nro_pagina);
+    if (send(socket_storage, &pagina_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando nro_pagina");
+        goto error;
+    }
+
+    // 5) Enviar tamaño del bloque/página
+    uint32_t size_net = htonl(data_size);
+    if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando tamaño de página");
+        goto error;
+    }
+
+    // 6) Enviar los datos
+    if (send(socket_storage, data, data_size, MSG_NOSIGNAL) != (ssize_t)data_size) {
+        log_error(logger, "Error enviando datos de página");
+        goto error;
+    }
+
+    // 7) Confirmación usando función existente
+    if (!recibir_respuesta_storage_simple(logger, socket_storage)) {
+        log_error(logger, "Storage devolvió error al escribir %s:%u", file_tag, nro_pagina);
+        goto error;
+    }
+
+    log_info(logger, "Página %s:%u escrita exitosamente en Storage", file_tag, nro_pagina);
+
+    free(filename);
+    free(tag);
+    return true;
+
+error:
+    free(filename);
+    free(tag);
+    return false;
 }

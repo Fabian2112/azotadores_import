@@ -403,14 +403,14 @@ void bucle_escuchar_master(void) {
             }
 
             case DESALOJAR_QUERY: {
-                /*
+                
                 // LOG OBLIGATORIO
                 t_list* elementos = recibir_paquete(logger, socket_master);
                 t_query query;
                 void* el0 = list_get(elementos, 0);
                 memcpy(&query.id, el0, sizeof(int));
                 log_info(logger, "## Query %u: Desalojada por pedido del Master", query.id);
-                */
+                
 
                 // log_info(logger, "Recibida orden DESALOJAR_QUERY");
                 // TODO: Implementar desalojo
