@@ -85,10 +85,18 @@ void* memory_leer(const char* file_tag, uint32_t nro_pagina) {
     usleep(memoria->retardo * 1000);
 
     t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+    // PAGE FAULT → cargar página
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en lectura (%s, pag=%u)", file_tag, nro_pagina);
         // Aquí se invocará luego a memory_cargar_pagina()
-        return NULL;
+        memory_cargar_pagina(file_tag, nro_pagina, NULL);
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+        if (!pagina || !pagina->presente) {
+            log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
+            return NULL;
+        }
     }
 
     pagina->last_used = memory_timestamp();
@@ -103,7 +111,20 @@ void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido)
     t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en escritura (%s, pag=%u)", file_tag, nro_pagina);
-        // cargamos la página desde storage si hace falta
+        
+        t_buffer* buffer = storage_solicitar_pagina(file_tag, nro_pagina);
+        memory_cargar_pagina(file_tag, nro_pagina, buffer);
+
+        if (buffer) {
+            free(buffer->stream);
+            free(buffer);
+        }
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+        if (!pagina || !pagina->presente) {
+            log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
+            return;
+        }
         return;
     }
 
@@ -113,6 +134,8 @@ void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido)
     pagina->modificada = true;
     pagina->usada = true;
     pagina->last_used = memory_timestamp();
+    
+    log_debug(logger, "Escritura OK en %s:%u (marco=%u)", file_tag, nro_pagina, pagina->marco);
 }
 
 // FUNCIONES AUXILIARES
@@ -331,6 +354,9 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
 
     uint32_t marco_liberado = victima->marco;
 
+    //LOG OBLIGATORIO
+    //log_info(logger, "Query %u: Se libera el Marco: %u perteneciente al - File: %s ",current_query_id, victima->marco, victima->file_tag);
+
     // Marcar página como no presente
     victima->presente = false;
     victima->marco = (uint32_t)-1;
@@ -384,6 +410,9 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
 
         t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
         list_add(tabla->paginas, pagina);
+
+        //LOG OBLIGATORIO
+        //log_info(logger, "Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s", current_query_id, marco, pagina->nro_pagina, pagina->file_tag);
     }
 
     // Copiar datos al marco

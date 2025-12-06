@@ -1,6 +1,9 @@
 #include "queryHelper.h"
 #include "memoryHelper.h"
 
+// ANALIZAR
+#include "memoryHelper.c"
+
 // CONSTANTES
 #define FILES_DIR "files"
 #define METADATA_FILENAME "metadata.config"
@@ -410,6 +413,37 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     char* tag;
     parse_file_tag(file_tag, &filename, &tag);
 
+    // INTENTAR HACER EL WRITE EN MEMORIA INTERNA
+    uint32_t pagina = offset / memoria->tam_pagina;
+    uint32_t offset_pag = offset % memoria->tam_pagina;
+
+    log_info(logger, "WRITE → página=%u offset_pag=%u", pagina, offset_pag);
+
+    void* marco_ptr = memory_leer(file_tag, pagina);
+    if (marco_ptr != NULL){
+        if (offset_pag + size > memoria->tam_pagina) {
+            log_warning(logger, "WRITE interno supera límite de página: escritura truncada");
+            size = memoria->tam_pagina - offset_pag;
+        }
+
+        memcpy((char*)marco_ptr + offset_pag, contenido, size);
+
+        // Marcar como modificada
+        t_pagina* p = memory_buscar_pagina(file_tag, pagina);
+        p->modificada = true;
+        p->usada = true;
+        p->last_used = memory_timestamp();
+
+        uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
+        log_info(logger, "Query %u: Acción: ESCRIBIR - Dirección Física: %u - Valor: '%s'", id, direccion_fisica, contenido);
+
+        free(filename);
+        free(tag);
+        return true;
+    }
+
+    log_warning(logger, "WRITE no pudo realizarse en Memoria Interna → fallback a Storage");
+
     // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
 
@@ -474,17 +508,55 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     uint32_t direccion = (uint32_t)atoi(direccion_str);
     uint32_t size_solicitado = (uint32_t)atoi(size_str);
 
-    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
-             id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
-
     if (WORKER_BLOCK_SIZE == 0) {
         log_error(logger, "ERROR CRÍTICO: WORKER_BLOCK_SIZE es 0");
         enviar_error_a_master(id, "Error: tamaño de bloque no inicializado");
         return false; // Error crítico
     }
 
+    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
+             id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
+
+    // INTENTAR LEER DESDE MEMORIA INTERNA
+    uint32_t pagina = direccion / memoria->tam_pagina;
+    uint32_t offset_pag = direccion % memoria->tam_pagina;
+
+    log_info(logger, "READ → página=%u offset_pag=%u", pagina, offset_pag);
+
+    void* marco_ptr = memory_leer(file_tag, pagina);
+
+    if (marco_ptr != NULL) {
+        log_info(logger, "READ atendido por Memoria Interna (%s pag=%u)", file_tag, pagina);
+
+        // Validar límites
+        if (offset_pag + size_solicitado > memoria->tam_pagina) {
+            log_warning(logger,
+                "READ interno supera límite de página: truncando lectura");
+            size_solicitado = memoria->tam_pagina - offset_pag;
+        }
+
+        // Copiar datos al buffer
+        char* buffer = malloc(size_solicitado + 1);
+        memcpy(buffer, (char*)marco_ptr + offset_pag, size_solicitado);
+        buffer[size_solicitado] = '\0';
+
+        t_pagina* p = memory_buscar_pagina(file_tag, pagina);
+        uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
+
+        char preview[17] = {0};
+        memcpy(preview, (char*)marco_ptr + offset_pag, 16);
+        log_info(logger, "Query %u: Acción: LEER - Dirección Física: %u - Valor: '%s'", id, direccion_fisica, preview);
+
+        // Enviar datos al Master
+        enviar_resultado_read_a_master(id, file_tag, buffer, size_solicitado);
+
+        free(buffer);
+        return true;
+    }
+
+    log_warning(logger, "READ no pudo realizarse en Memoria Interna → fallback a Storage");    
+
     enviar_pc_a_storage(current_pc, socket_storage);
-    usleep(50000);
 
     // CALCULAR BLOQUES CON BLOCK_SIZE=16
     uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
@@ -663,6 +735,39 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     parse_file_tag(file_tag, &filename, &tag);
     
     log_info(logger, "FLUSH parseado: filename='%s', tag='%s'", filename, tag);
+
+    // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
+    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
+    
+    if (!tabla) {
+        log_warning(logger, "FLUSH: no existe tabla para %s", file_tag);
+        // Igual continuar flujo estándar, no es error
+    } else {
+        int total_paginas = list_size(tabla->paginas);
+        log_info(logger, "FLUSH: tabla %s tiene %d páginas", file_tag, total_paginas);
+
+        for (int i = 0; i < total_paginas; i++) {
+            t_pagina* pag = list_get(tabla->paginas, i);
+
+            if (pag->presente && pag->modificada) {
+                log_info(logger, "FLUSH: enviando página modificada %s:%u al Storage",
+                         file_tag, pag->nro_pagina);
+
+                void* marco_ptr = memory_get_marco_ptr(pag->marco);
+
+                // Enviar página al Storage
+                storage_escribir_pagina(file_tag, pag->nro_pagina, 
+                                        marco_ptr, memoria->tam_pagina);
+
+                // Marcar como no modificada
+                pag->modificada = false;
+
+                log_info(logger, "FLUSH: página %s:%u limpiada (modificada=false)",
+                         file_tag, pag->nro_pagina);
+            }
+        }
+    }
+
 
     // ENVIAR PC
     enviar_pc_a_storage(current_pc, socket_storage);
