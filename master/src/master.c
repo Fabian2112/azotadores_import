@@ -927,25 +927,32 @@ void planificar_siguiente_query(void) {
                 }
             }
         } 
-        else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
+        else if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0 || 
+                strcmp(config_global->algoritmo_planificacion, "prioridades") == 0) {
+            // Aceptar mayúsculas y minúsculas
+            log_info(logger, "✅ EJECUTANDO ALGORITMO DE PRIORIDADES");
+            
             if (!list_is_empty(lista_queries_ready)) {
-            // PRIORIDADES: Tomar el PRIMER elemento (mayor prioridad)
-            // La lista ya está ordenada por prioridad
-            query_a_ejecutar = list_get(lista_queries_ready, 0);
-            list_remove(lista_queries_ready, 0);
-            
-            log_info(logger, "📝 PRIORIDADES - Query: %d (prioridad: %d)", 
-                    query_a_ejecutar->query_id, query_a_ejecutar->prioridad);
-            
-            // Debug: mostrar orden actual para PRIORIDADES
-            log_info(logger, "=== ORDEN ACTUAL PRIORIDADES ===");
-            for (int i = 0; i < list_size(lista_queries_ready); i++) {
-                t_query* q = list_get(lista_queries_ready, i);
-                log_info(logger, "[%d] Query %d - Prioridad: %d", 
-                        i, q->query_id, q->prioridad);
-            }
+                // Tomar la query con mayor prioridad
+                query_a_ejecutar = obtener_query_mayor_prioridad();
+                
+                if (query_a_ejecutar != NULL) {
+                    log_info(logger, "📝 PRIORIDADES - Query seleccionada: %d (prioridad: %d)", 
+                            query_a_ejecutar->query_id, query_a_ejecutar->prioridad);
+                    
+                    worker_asignado = seleccionar_worker_prioridades(query_a_ejecutar);
+                    
+                    if (worker_asignado == NULL) {
+                        log_info(logger, "No hay worker disponible para Query %d", 
+                                query_a_ejecutar->query_id);
+                        // Reinsertar manteniendo orden
+                        agregar_query_a_ready(query_a_ejecutar);
+                        break;
+                    }
+                }
             }
         }
+
         
         if (query_a_ejecutar == NULL || worker_asignado == NULL) {
             log_error(logger, "❌ No se pudo asignar query a worker");
