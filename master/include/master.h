@@ -42,6 +42,7 @@ typedef struct {
     bool ocupado;
     bool conectado;
     int query_actual;
+    bool estado_desalojo;
 } t_worker;
 
 typedef struct {
