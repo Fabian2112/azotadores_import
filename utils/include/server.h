@@ -10,6 +10,13 @@ typedef struct {
     t_log* logger;
 } client_context_t;
 
+ssize_t recv_con_deteccion_desalojo(
+    int socket_storage,
+    int socket_master,
+    void* buffer,
+    size_t size,
+    int flags
+);
 
 
 //SERVIDOR
@@ -28,6 +35,7 @@ int recibir_paquete_completo(t_log* logger, int socket, void** buffer);
 char* recibir_string(int socket_cliente, t_log* logger);
 void* handle_client(void* arg);
 void enviar_ok(int socket_cliente);
+void enviar_error(int socket);
 
 void debug_recibir_tamaño_buffer(t_log* logger, int socket_qc);
 t_list* recibir_paquete_mejorado(t_log* logger, int socket_cliente);

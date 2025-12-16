@@ -3,14 +3,201 @@
 #include "memoryHelper.h"
 
 // VARIABLES GLOBALES
-t_log* logger = NULL;
-t_config* config = NULL;
-int socket_storage = -1;
-int socket_master  = -1;
-uint32_t WORKER_BLOCK_SIZE = 0;
-char* WORKER_ID = NULL;
-static bool IS_MOCK = false;
-extern uint32_t current_pc;
+
+
+static uint32_t query_actual_id = 0;
+
+static volatile bool desalojo_solicitado = false;
+static volatile bool desalojo_en_progreso = false;
+
+static volatile bool esperando_envio_pc = false;
+
+static volatile bool desalojar_flag = false;
+static bool detener_query_actual = false;
+static bool desalojo_listo = false;
+static bool master_esperando_pc = false;
+
+static pthread_mutex_t mutex_desalojo_sinc = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mutex_ejecucion = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_cond_t cond_desalojo_iniciado = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t cond_desalojo_finalizado = PTHREAD_COND_INITIALIZER;
+
+// Semaforos para sincronización master-worker
+static sem_t sem_desalojo_iniciado;
+static sem_t sem_pc_enviado;
+static sem_t sem_ack_recibido;
+
+// Flag para operaciones atómicas
+static volatile bool operacion_atomica_activa = false;
+
+
+#define OPERACION_ATOMICA_INICIADA  0xE1E1E1E1
+#define OPERACION_ATOMICA_COMPLETADA 0xD0D0D0D0
+#define OPERACION_ATOMICA_INTERRUMPIDA 0xDEADDEAD
+
+
+#define VERIFICAR_DESALOJO_RETORNA_FALSE() \
+    do { \
+        if (desalojo_solicitado && !operacion_atomica_activa) { \
+            log_warning(logger, "[Q%u] Desalojo detectado, abortando operación", query_actual_id); \
+            return false; \
+        } \
+    } while(0)
+
+#define VERIFICAR_DESALOJO_RETORNA_NULL() \
+    do { \
+        if (desalojo_solicitado && !operacion_atomica_activa) { \
+            log_warning(logger, "[Q%u] Desalojo detectado, retornando NULL", query_actual_id); \
+            return NULL; \
+        } \
+    } while(0)
+
+// En el Worker, al iniciar READ/WRITE:
+void iniciar_operacion_atomica(uint32_t query_id, uint32_t pc) {
+    if (socket_storage >= 0) {
+        uint32_t marker = htonl(OPERACION_ATOMICA_INICIADA);
+        send(socket_storage, &marker, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        uint32_t query_id_net = htonl(query_id);
+        send(socket_storage, &query_id_net, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        uint32_t pc_net = htonl(pc);
+        send(socket_storage, &pc_net, sizeof(uint32_t), MSG_NOSIGNAL);
+    }
+}
+
+// Función principal para manejar desalojo (síncrona, en thread principal)
+void manejar_desalojo_sincrono(void) {
+    log_info(logger, "════════════════════════════════════════");
+    log_info(logger, "🚨 INICIANDO PROTOCOLO DE DESALOJO SÍNCRONO");
+    log_info(logger, "════════════════════════════════════════");
+    
+    // Marcar que estamos en desalojo
+    desalojo_solicitado = true;
+    desalojo_en_progreso = true;
+    
+    // 1. Notificar al master que iniciamos desalojo
+    log_info(logger, "📤 Notificando inicio de desalojo al master");
+    sem_post(&sem_desalojo_iniciado);
+    
+    // 2. Esperar a que el master nos pida el PC
+    log_info(logger, "⏳ Esperando solicitud de PC del master...");
+    sem_wait(&sem_pc_enviado);
+    
+    // 3. Obtener PC actual de forma atómica
+    pthread_mutex_lock(&mutex_current_pc);
+    uint32_t pc_actual = current_pc;
+    pthread_mutex_unlock(&mutex_current_pc);
+    
+    // 4. Enviar PC al master
+    enviar_pc_al_master(pc_actual);
+    
+    // 5. Esperar ACK del master
+    log_info(logger, "📍 Esperando ACK del master...");
+    sem_wait(&sem_ack_recibido);
+    
+    // 6. Marcar desalojo como completado y notificar al thread principal
+    pthread_mutex_lock(&mutex_desalojo_completo);
+    desalojo_completado = true;
+    pc_desalojo = pc_actual;
+    pthread_cond_signal(&cond_desalojo_completo);
+    pthread_mutex_unlock(&mutex_desalojo_completo);
+    
+    // 7. Completar desalojo
+    desalojo_en_progreso = false;
+    query_en_ejecucion = false;
+    
+    log_info(logger, "════════════════════════════════════════");
+    log_info(logger, "✅ DESALOJO COMPLETADO - PC: %u", pc_actual);
+    log_info(logger, "════════════════════════════════════════");
+}
+
+
+// Función para recibir con detección de desalojo
+ssize_t recibir_con_deteccion_desalojo(int socket, void* buffer, size_t size, int flags) {
+    while (true) {
+        // 🔎 Verificar si hay desalojo activo antes de intentar recibir
+        if (desalojo_solicitado && !operacion_atomica_activa) {
+            log_warning(logger, "[Q%u] 🚨 Recepción interrumpida por desalojo", query_actual_id);
+            return 0; // Indica interrupción
+        }
+
+        // ✅ Espera bloqueante en el socket
+        ssize_t bytes = recv(socket, buffer, size, flags);
+
+        if (bytes < 0) {
+            if (errno == EINTR) {
+                // Si fue interrumpido por señal, reintentar
+                continue;
+            }
+            log_error(logger, "[Q%u] Error en recv: %s", query_actual_id, strerror(errno));
+            return -1;
+        }
+
+        if (bytes == 0) {
+            // Conexión cerrada
+            log_warning(logger, "[Q%u] Conexión cerrada por el peer", query_actual_id);
+            return 0;
+        }
+
+        // ✅ Si recibimos datos, devolverlos normalmente
+        return bytes;
+    }
+}
+
+// Al completar exitosamente:
+void completar_operacion_atomica(uint32_t query_id) {
+    if (socket_storage >= 0) {
+        uint32_t marker = htonl(OPERACION_ATOMICA_COMPLETADA);
+        send(socket_storage, &marker, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        uint32_t query_id_net = htonl(query_id);
+        send(socket_storage, &query_id_net, sizeof(uint32_t), MSG_NOSIGNAL);
+    }
+}
+
+
+// Función para verificar y manejar estado de desalojo
+bool verificar_desalojo_activo(void) {
+    pthread_mutex_lock(&mutex_desalojo);
+    bool desalojado = desalojar_flag;
+    pthread_mutex_unlock(&mutex_desalojo);
+    return desalojado;
+}
+
+// Macro para logs con query_id
+#define LOG_QUERY(level, fmt, ...) \
+    do { \
+        pthread_mutex_lock(&mutex_query_actual); \
+        uint32_t qid = query_actual_id; \
+        pthread_mutex_unlock(&mutex_query_actual); \
+        log_##level(logger, "[Q%u] " fmt, qid, ##__VA_ARGS__); \
+    } while(0)
+
+
+
+typedef struct {
+    int socket_master;
+    uint32_t query_id;
+    t_log* logger;
+} thread_desalojo_args_t;
+
+void solicitar_pc_para_desalojo(void) {
+    pthread_mutex_lock(&mutex_desalojo_sinc);
+    
+    // ✅ 1. SEÑALIZAR AL WORKER QUE ENVIE EL PC
+    desalojo_listo = true;
+    pthread_cond_signal(&cond_desalojo_finalizado);
+    
+    // ✅ 2. ESPERAR A QUE EL WORKER ESTÉ LISTO
+    while (!master_esperando_pc) {
+        pthread_cond_wait(&cond_desalojo_iniciado, &mutex_desalojo_sinc);
+    }
+    
+    pthread_mutex_unlock(&mutex_desalojo_sinc);
+}
+
 
 // INICIALIZACION
 void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
@@ -24,18 +211,6 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
         exit(1);
     }
     
-    // Verificar si existe MODE en la configuración
-    if (config_has_property(config, "MODE")) {
-        const char* mode = config_get_string_value(config, "MODE");
-        IS_MOCK = (mode && strcmp(mode, "MOCK") == 0);
-        if (IS_MOCK) {
-            log_info(logger, "Modo MOCK activado - Conexiones reales deshabilitadas");
-        }
-    } else {
-        IS_MOCK = false;
-        log_info(logger, "Modo REAL activado - Conectando a módulos reales");
-    }
-
     WORKER_ID = strdup(worker_id);
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
     
@@ -61,7 +236,7 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
                 log_info(logger, "  %s = %s", propiedades[i], valor ? valor : "NULL");
             }
         } else {
-            log_warning(logger, "  %s = NO ENCONTRADO", propiedades[i]);
+            log_info(logger, "  %s = NO ENCONTRADO", propiedades[i]);
         }
     }
     log_info(logger, "=== FIN DEBUG ===");
@@ -149,13 +324,6 @@ void iniciar_memoria(){
 
 // Conectar y pedir block size al Storage
 int conectar_storage(void) {
-    //codigo para testear worker sin otros modulos
-    if (IS_MOCK) { 
-        log_info(logger, "[MOCK] Saltando conexión a Storage");
-        return 0;
-    }
-    //
-
     char* ip_storage = config_get_string_value(config, "IP_STORAGE");
     char* puerto_storage_str = config_get_string_value(config, "PUERTO_STORAGE");
     int puerto_storage = atoi(puerto_storage_str);
@@ -171,11 +339,6 @@ int conectar_storage(void) {
 }
 
 int handshake_storage_pedir_blocksize(void) {
-    if (IS_MOCK) {
-        WORKER_BLOCK_SIZE = (uint32_t) config_get_int_value(config, "BLOCK_SIZE_MOCK");
-        log_info(logger, "[MOCK] BLOCK_SIZE=%u", WORKER_BLOCK_SIZE);
-        return 0;
-    }
 
     log_info(logger, "Enviando GET_BLOCK_SIZE (100) al Storage con ID: %s", WORKER_ID);
 
@@ -245,12 +408,6 @@ int handshake_storage_pedir_blocksize(void) {
 
 // Conectar al Master y enviar ID
 int conectar_master(void) {
-    //codigo para testear worker sin otros modulos
-    if (IS_MOCK) {
-        log_info(logger, "[MOCK] Saltando conexión a Master");
-        return 0;
-    }
-    //
 
     char* ip_master = config_get_string_value(config, "IP_MASTER");
     char* puerto_master_str = config_get_string_value(config, "PUERTO_MASTER");
@@ -267,11 +424,6 @@ int conectar_master(void) {
 }
 
 int handshake_master_enviar_id(void) {
-    //codigo para testear worker sin otros modulos
-    if (IS_MOCK) {
-        log_info(logger, "[MOCK] Handshake Master omitido");
-        return 0;
-    }
 
     // Enviar HANDSHAKE_WORKER (102) al Master CON EL ID
     op_code cod_op = HANDSHAKE_WORKER;
@@ -326,93 +478,115 @@ int handshake_master_enviar_id(void) {
     }
 }
 
+t_list* recibir_paquete_query(t_log* logger, int socket) {
+    log_info(logger, "⏳ Iniciando recepción de paquete query...");
+    
+    t_list* elementos = list_create();
+    
+    // 1. Recibir query_id (int) - ✅ CONVERSIÓN network -> host
+    int query_id_network;
+    ssize_t bytes = recv(socket, &query_id_network, sizeof(int), MSG_WAITALL);
+    if (bytes != sizeof(int)) {
+        log_error(logger, "Error recibiendo query_id: %zd bytes", bytes);
+        list_destroy(elementos);
+        return NULL;
+    }
+    int query_id = ntohl(query_id_network);  // ✅ CONVERSIÓN
+    
+    int* query_id_ptr = malloc(sizeof(int));
+    *query_id_ptr = query_id;
+    list_add(elementos, query_id_ptr);
+    
+    // 2. Recibir pc (int) - ✅ CONVERSIÓN network -> host
+    int pc_network;
+    bytes = recv(socket, &pc_network, sizeof(int), MSG_WAITALL);
+    if (bytes != sizeof(int)) {
+        log_error(logger, "Error recibiendo pc: %zd bytes", bytes);
+        list_destroy_and_destroy_elements(elementos, free);
+        return NULL;
+    }
+    int pc = ntohl(pc_network);  // ✅ CONVERSIÓN
+    
+    int* pc_ptr = malloc(sizeof(int));
+    *pc_ptr = pc;
+    list_add(elementos, pc_ptr);
+    
+    // 3. Recibir tamaño del path (uint32_t) - ✅ YA ESTABA CORRECTO
+    uint32_t tam_path_network;
+    bytes = recv(socket, &tam_path_network, sizeof(uint32_t), MSG_WAITALL);
+    if (bytes != sizeof(uint32_t)) {
+        log_error(logger, "Error recibiendo tam_path: %zd bytes", bytes);
+        list_destroy_and_destroy_elements(elementos, free);
+        return NULL;
+    }
+    uint32_t tam_path = ntohl(tam_path_network);
+    
+    // 4. Recibir el path
+    char* path = malloc(tam_path);
+    if (!path) {
+        log_error(logger, "Error allocando %u bytes para path", tam_path);
+        list_destroy_and_destroy_elements(elementos, free);
+        return NULL;
+    }
+    
+    bytes = recv(socket, path, tam_path, MSG_WAITALL);
+    if (bytes != (ssize_t)tam_path) {
+        log_error(logger, "Error recibiendo path: %zd de %u bytes", bytes, tam_path);
+        free(path);
+        list_destroy_and_destroy_elements(elementos, free);
+        return NULL;
+    }
+    
+    list_add(elementos, path);
+    
+    log_info(logger, "✅ Paquete query recibido: query_id=%d, pc=%d, path=%s", 
+             query_id, pc, path);
+    
+    return elementos;
+}
+
 // Placeholder: bucle para recibir mensajes del Master
 void bucle_escuchar_master(void) {
-    log_info(logger, "Entrando al loop de escucha del Master...");
-    
     while (1) {
-        log_info(logger, "Esperando operación del Master...");
-        op_code cod = recibir_operacion(logger, socket_master);
-        if (cod == -1) {
-            log_warning(logger, "Se perdió la conexión con Master");
+        op_code cod_op;
+        ssize_t bytes = recv(socket_master, &cod_op, sizeof(op_code), 0);
+        
+        if (bytes <= 0) {
+            log_warning(logger, "Conexión con Master cerrada o error");
             break;
         }
-
-        log_info(logger, "Operación recibida del Master: %d", cod);
-
-        switch (cod) {
-            case EJECUTAR_QUERY: {  // Cambiar de ASSIGN_QUERY a EJECUTAR_QUERY
-                log_info(logger, "Recibida orden EJECUTAR_QUERY");
-
-                // Recibir el paquete con los campos serializados (query_id, pc, tam_path, path)
-                t_list* elementos = recibir_paquete(logger, socket_master);
-                if (elementos == NULL) {
-                    log_error(logger, "Error al recibir paquete EJECUTAR_QUERY");
+        
+        log_info(logger, "📨 Mensaje recibido del Master: op_code=%d", cod_op);
+        
+        switch (cod_op) {
+            case EJECUTAR_QUERY: {
+                t_list* elementos = recibir_paquete_query(logger, socket_master);
+                if (!elementos) {
+                    log_error(logger, "Error recibiendo paquete de query");
                     break;
                 }
-
-                // Esperamos 4 elementos: int id, int pc, int tam_path, char[path]
-                if (list_size(elementos) < 3) {
-                    log_error(logger, "Paquete EJECUTAR_QUERY incompleto");
-                    list_destroy_and_destroy_elements(elementos, free);
-                    break;
-                }
-
+                
                 t_query query;
-                // Elemento 0: query id
-                void* el0 = list_get(elementos, 0);
-                memcpy(&query.id, el0, sizeof(int));
-
-                // Elemento 1: pc
-                void* el1 = list_get(elementos, 1);
-                memcpy(&query.pc, el1, sizeof(int));
-
-                // Elemento 2: puede ser tam_path o directamente el path (depende de cómo se serializó)
-                // En nuestro Master serializamos tam_path (uint32_t) y luego el path como elemento separado.
-                char* path_str = NULL;
-                if (list_size(elementos) >= 4) {
-                    // elemento 2 = tam_path, elemento 3 = path
-                    void* el2 = list_get(elementos, 2);
-                    uint32_t tam_path = 0;
-                    memcpy(&tam_path, el2, sizeof(uint32_t));
-                    void* el3 = list_get(elementos, 3);
-                    path_str = strdup((char*)el3);
-                } else {
-                    // Si no hay elemento de tam_path, tomar directamente el tercer elemento como string
-                    void* el2 = list_get(elementos, 2);
-                    path_str = strdup((char*)el2);
-                }
-
-                query.path = path_str;
-
-                log_info(logger, "Query ID recibido: %u", query.id);
-                log_info(logger, "PC recibido: %u", query.pc);
-                log_info(logger, "Path recibido: %s", query.path);
-
-                log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", 
-                         query.id, query.path);
-
-                // Ejecutar la query
+                query.id   = *(int*)list_get(elementos, 0);
+                query.pc   = *(int*)list_get(elementos, 1);
+                query.path = strdup((char*)list_get(elementos, 2));
+                
                 ejecutar_query(&query);
-
+                
                 free(query.path);
-
-                // Liberar elementos
                 list_destroy_and_destroy_elements(elementos, free);
                 break;
             }
-
+            
             case DESALOJAR_QUERY: {
-                log_info(logger, "Recibida orden DESALOJAR_QUERY");
-                // TODO: Implementar desalojo
-                // Enviar PC actual al Master
-                int pc_actual = 0; // Obtener PC real de la query en ejecución
-                send(socket_master, &pc_actual, sizeof(int), MSG_NOSIGNAL);
+                // ✅ Este caso ya NO debe manejarse aquí
+                // El desalojo se maneja en verificar_desalojo_durante_ejecucion
+                log_warning(logger, "DESALOJAR_QUERY recibido, pero se maneja en ejecución");
                 break;
             }
-
+            
             default:
-                log_warning(logger, "Cod_op no reconocido desde Master: %d", cod);
+                log_warning(logger, "Worker ignoró op_code no manejado desde Master: %d", cod_op);
                 break;
         }
     }
@@ -421,7 +595,28 @@ void bucle_escuchar_master(void) {
 
 // Función para notificar al Master que se está realizando una lectura
 void enviar_notificacion_lectura_master(uint32_t query_id) {
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR
+    pthread_mutex_lock(&mutex_desalojo);
+    if (desalojar_flag) {
+        pthread_mutex_unlock(&mutex_desalojo);
+        log_warning(logger, "[Q%u] ❌ NO se envía notificación de lectura (desalojo activo)", 
+                   query_id);
+        return;
+    }
+    pthread_mutex_unlock(&mutex_desalojo);
+
     log_info(logger, "Notificando lectura al Master - Query %u", query_id);
+
+    // ✅ VERIFICAR DETENCIÓN ANTES DE ENVIAR
+    pthread_mutex_lock(&mutex_ejecucion);
+    if (detener_query_actual) {
+        pthread_mutex_unlock(&mutex_ejecucion);
+        log_warning(logger, "[Q%u] NO se envía notificación de lectura (query desalojada)", 
+                   query_id);
+        return;
+    }
+    pthread_mutex_unlock(&mutex_ejecucion);
     
     t_paquete* paquete = crear_paquete(MENSAJE_LECTURA, logger);
     
@@ -479,67 +674,103 @@ void enviar_error_a_master(uint32_t query_id, const char* mensaje_error) {
     log_info(logger, "Error enviado al Master - Query %u", query_id);
 }
 
+void resetear_estado_desalojo(void) {
+    pthread_mutex_lock(&mutex_desalojo);
+    desalojar_flag = false;
+    desalojo_solicitado = 0;
+    pthread_mutex_unlock(&mutex_desalojo);
+    
+    log_info(logger, "✅ Estado de desalojo reseteado");
+}
+
+// Función para pausar la ejecución cuando se detecta desalojo
+void pausar_ejecucion_por_desalojo(void) {
+    pthread_mutex_lock(&mutex_desalojo);
+    bool pausar = desalojar_flag;
+    pthread_mutex_unlock(&mutex_desalojo);
+    
+    while (pausar) {
+        usleep(100000); // 100ms
+        pthread_mutex_lock(&mutex_desalojo);
+        pausar = desalojar_flag;
+        pthread_mutex_unlock(&mutex_desalojo);
+    }
+}
+
 // Ejecutar Query
 void ejecutar_query(t_query* q) {
-    const char* base_path = config_get_string_value(config, "PATH_QUERIES");
-    char fullpath[PATH_MAX];
+    // ✅ INICIALIZACIÓN SIMPLE - SIN DESALOJO
+    current_pc = q->pc;
+    query_en_ejecucion = true;
+    query_actual_id = q->id;
     
-    snprintf(fullpath, sizeof(fullpath), "%s/%s", base_path, q->path);
-
-    FILE* file = fopen(fullpath, "r");
-    if (!file) {
-        log_error(logger, "No se pudo abrir la query: %s", fullpath);
+    log_info(logger, "════════════════════════════════════════════════════════════");
+    log_info(logger, "🚀 INICIANDO EJECUCIÓN DE QUERY %u", q->id);
+    log_info(logger, "   PC inicial: %u", q->pc);
+    log_info(logger, "   Path: %s", q->path);
+    log_info(logger, "════════════════════════════════════════════════════════════");
+    
+    FILE* archivo = fopen(q->path, "r");
+    if (!archivo) {
+        log_error(logger, "❌ Error al abrir archivo de query: %s", q->path);
         enviar_error_a_master(q->id, "No se pudo abrir archivo de query");
+        query_en_ejecucion = false;
+        free(q->path);
+        free(q);
         return;
     }
-
-    char* line = NULL;
-    size_t len = 0;
-    uint32_t pc = q->pc;
-    bool query_exitosa = true;
-
-    // Notificar inicio de query al Master
-    enviar_notificacion_lectura_master(q->id);
-
-    log_info(logger, "## Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
-
-    while (getline(&line, &len, file) != -1) {
-        line[strcspn(line, "\n")] = '\0';
-        
-        // Ignorar líneas vacías y comentarios
-        if (strlen(line) == 0 || line[0] == '#') continue;
-        
-        log_info(logger, "## Query %u: PC=%u - Instrucción: %s", q->id, pc, line);
-        
-        if (pc >= q->pc) {
-            current_pc = pc;
-            
-            // Solo detener si ejecutar_instruccion retorna false
-            if (!ejecutar_instruccion(q->id, line, pc)) {
-                log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", q->id);
-                query_exitosa = false;
-                break;
-            }
-            
-            log_info(logger, "## Query %u: - Instrucción procesada: %s", q->id, line);
+    
+    char linea[512];
+    uint32_t pc_actual = q->pc;
+    
+    // Posicionar en PC inicial
+    if (q->pc > 0) {
+        for (uint32_t i = 0; i < q->pc; i++) {
+            if (!fgets(linea, sizeof(linea), archivo)) break;
         }
-        
-        pc++;
-    }
-
-    free(line);
-    fclose(file);
-
-    if (query_exitosa) {
-        log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        // Enviar END normal al master
-        ejecutar_END(q->id);
-    } else {
-        log_error(logger, "## Query %u: Finalizada con errores críticos.", q->id);
-        // Ya se envió el error durante la ejecución
     }
     
-    current_pc = 0;
+    // ✅ BUCLE SIMPLE - SIN VERIFICACIONES CONSTANTES
+    while (fgets(linea, sizeof(linea), archivo)) {
+        // Solo verificar desalojo una vez por instrucción
+        if (hay_desalojo_pendiente()) {
+            log_warning(logger, "[Q%u] ⏸️  DESALOJO solicitado - deteniendo", q->id);
+            break;
+        }
+        
+        linea[strcspn(linea, "\n")] = 0;
+        
+        log_info(logger, "## Query %u: Line %u [PC=%u] - %s", 
+                 q->id, pc_actual + 1, pc_actual, linea);
+        
+        current_pc = pc_actual;
+        
+        // ✅ EJECUTAR SIN COMPLICACIONES - usa la función existente
+        bool resultado = ejecutar_instruccion(q->id, linea, pc_actual);
+        
+        if (!resultado || detener_query_actual) { 
+            break;
+        }
+        
+        pc_actual++;
+    }
+    
+    fclose(archivo);
+    
+    // ✅ ENVIAR END SI SE COMPLETÓ (no si fue desalojada)
+    if (!hay_desalojo_pendiente() && !detener_query_actual) {
+        log_info(logger, "[Q%u] ✅ QUERY COMPLETADA - Enviando END", q->id);
+        ejecutar_END(q->id);
+    }
+    
+    query_en_ejecucion = false;
+    query_actual_id = 0;
+    
+    // Liberar memoria
+    free(q->path);
+    free(q);
+    
+    log_info(logger, "[Q%u] Ejecución finalizada", q->id);
 }
 
 // Cleanup
@@ -553,6 +784,7 @@ void finalizar_worker(void) {
     if (logger) log_destroy(logger);
     if (WORKER_ID) free(WORKER_ID);    
 }
+
 
 bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
     int respuesta_network;
@@ -581,49 +813,76 @@ bool recibir_respuesta_storage_simple(t_log* logger, int socket) {
     }
 }
 
+// Nuevo: Señalizar al Storage que la operación fue interrumpida
+void completar_operacion_interrumpida(uint32_t query_id) {
+    if (socket_storage >= 0) {
+        log_info(logger, "[Q%u] Enviando interrupción de op. atómica al Storage", query_id);
+        uint32_t marker = htonl(OPERACION_ATOMICA_INTERRUMPIDA); // Usar la macro definida
+        send(socket_storage, &marker, sizeof(uint32_t), MSG_NOSIGNAL);
+
+        uint32_t query_id_net = htonl(query_id);
+        send(socket_storage, &query_id_net, sizeof(uint32_t), MSG_NOSIGNAL);
+
+        log_info(logger, "[Q%u] Interrupción de op. atómica enviada", query_id);
+    }
+}
+
+
 // Función para recibir página del Storage (para READ/WRITE)
 t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
-    // Primero recibir el código de operación
+    // Recibir código de operación (BLOQUEANTE)
     int cod_op_network;
     ssize_t bytes_recv = recv(socket, &cod_op_network, sizeof(int), MSG_WAITALL);
     
     if (bytes_recv <= 0) {
-        log_error(logger, "Error al recibir código OP del Storage");
+        log_error(logger, "Error recibiendo código OP del Storage: %s", strerror(errno));
         return NULL;
     }
     
     int cod_op = ntohl(cod_op_network);
     log_info(logger, "Storage respondió con código: %d", cod_op);
     
-    if (cod_op == OP_ERROR) {
-        log_warning(logger, "Storage respondió con error - operación no realizada");
+    if (cod_op == OP_DESALOJO_STORAGE) {
+        log_warning(logger, "[Q%u] 🚨 Storage solicitó Desalojo (código %d)", query_actual_id, cod_op);
+
+        // 1. Notificar al Master que el Worker puede ser desalojado
+        desalojo_solicitado = true;
+
+        completar_operacion_interrumpida(query_actual_id);
+
+        pthread_mutex_lock(&mutex_ejecucion);
+        detener_query_actual = true;
+        pthread_mutex_unlock(&mutex_ejecucion);
+        
+        return NULL;
+    }
+    if (cod_op == OP_ERROR || cod_op == 210) {
+        log_warning(logger, "Storage respondió con error");
         return NULL;
     }
     
-    if (cod_op != OP_OK) {
-        log_error(logger, "Código OP inesperado del Storage: %d (esperaba %d)", 
-                 cod_op, OP_OK);
+    if (cod_op != OP_OK && cod_op != 209) {
+        log_error(logger, "Código OP inesperado: %d", cod_op);
         return NULL;
     }
     
-    // Recibir tamaño del buffer
+    // Recibir tamaño del buffer (BLOQUEANTE)
     uint32_t size_network;
     bytes_recv = recv(socket, &size_network, sizeof(uint32_t), MSG_WAITALL);
     
     if (bytes_recv <= 0) {
-        log_error(logger, "Error al recibir tamaño del buffer");
+        log_error(logger, "Error recibiendo tamaño del buffer");
         return NULL;
     }
     
     uint32_t size = ntohl(size_network);
-    log_info(logger, "Tamaño de página recibida: %u bytes", size);
+    log_info(logger, "Tamaño de página: %u bytes", size);
     
-    // VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
-    uint32_t expected_size = WORKER_BLOCK_SIZE;
-    if (size != expected_size) {
-        log_error(logger, "Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
-                 size, expected_size);
-        size = expected_size; // Forzar el tamaño correcto
+    // Validar tamaño
+    if (size > WORKER_BLOCK_SIZE) {
+        log_warning(logger, "Tamaño %u > BLOCK_SIZE %u, usando BLOCK_SIZE", 
+                   size, WORKER_BLOCK_SIZE);
+        size = WORKER_BLOCK_SIZE;
     }
     
     if (size == 0) {
@@ -634,15 +893,10 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return buffer;
     }
     
-    if (size > 1000000) {
-        log_error(logger, "Tamaño de página excesivo: %u bytes", size);
-        return NULL;
-    }
-    
-    // Recibir datos
+    // Allocar buffer
     t_buffer* buffer = malloc(sizeof(t_buffer));
     if (!buffer) {
-        log_error(logger, "Error al allocar buffer");
+        log_error(logger, "Error allocando buffer");
         return NULL;
     }
     
@@ -650,20 +904,34 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     buffer->stream = malloc(size);
     
     if (!buffer->stream) {
-        log_error(logger, "Error al allocar stream del buffer");
+        log_error(logger, "Error allocando stream");
         free(buffer);
         return NULL;
     }
     
-    // RECIBIR EXACTAMENTE 'size' BYTES
+    // Recibir datos (BLOQUEANTE - CRUCIAL)
     bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
+    
     if (bytes_recv != (ssize_t)size) {
-        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);
+        log_error(logger, "Error recibiendo datos: %zd de %u bytes (error: %s)", 
+                 bytes_recv, size, strerror(errno));
         free(buffer->stream);
         free(buffer);
         return NULL;
     }
     
-    log_info(logger, "Página recibida exitosamente: %u bytes", size);
+    log_info(logger, "✅ Página recibida: %u bytes", size);
     return buffer;
+}
+
+// Nueva función (en queryHelper.c) para notificar al Master
+void enviar_solicitud_desalojo_a_master(uint32_t query_id) {
+    log_info(logger, "Enviando solicitud de desalojo al Master - Query %u", query_id);
+    t_paquete* paquete = crear_paquete(SOLICITUD_DESALOJO, logger); // Asumo SOLICITUD_DESALOJO = 104
+    
+    // Agregar query_id
+    agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
+    
+    enviar_paquete(paquete, socket_master);
+    eliminar_paquete(paquete);
 }

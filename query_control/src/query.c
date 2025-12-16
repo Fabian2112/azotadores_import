@@ -9,55 +9,67 @@ pthread_t hilo_escucha;
 bool sistema_activo = true;
 int contador_queries = 0;
 
+
 void enviar_nueva_query(char* archivo, int prioridad) {
     log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d",
              archivo, prioridad);
 
     if (query_info_global->socket_master <= 0) {
         log_error(logger, "Socket inválido: no hay conexión con el Master");
+        printf("Error: No hay conexión con el Master\n");
         return;
     }
 
-    // ✅ Enviar directamente el tamaño del path
+    // Verificar que el archivo exista localmente antes de enviar
+    FILE* test = fopen(archivo, "r");
+    if (test == NULL) {
+        log_error(logger, "Archivo no encontrado localmente: %s", archivo);
+        printf("Error: Archivo '%s' no encontrado\n", archivo);
+        return;
+    }
+    fclose(test);
+
+    // Enviar tamaño del path
     uint32_t tam_path = strlen(archivo) + 1;
     uint32_t tam_path_network = htonl(tam_path);
-    ssize_t bytes_sent = send(query_info_global->socket_master, &tam_path_network, sizeof(uint32_t), MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
+    
+    if (send(query_info_global->socket_master, &tam_path_network, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t)) {
         log_error(logger, "Error al enviar tamaño del path");
+        printf("Error de conexión con el Master\n");
         return;
     }
     log_info(logger, "Tamaño del path enviado: %u bytes", tam_path);
 
-    // ✅ Enviar el path
-    bytes_sent = send(query_info_global->socket_master, archivo, tam_path, MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
+    // Enviar el path
+    if (send(query_info_global->socket_master, archivo, tam_path, MSG_NOSIGNAL) != (ssize_t)tam_path) {
         log_error(logger, "Error al enviar path");
+        printf("Error de conexión con el Master\n");
         return;
     }
     log_info(logger, "Path enviado: '%s'", archivo);
 
-    // ✅ Enviar la prioridad
+    // Enviar la prioridad
     int prioridad_network = htonl(prioridad);
-    bytes_sent = send(query_info_global->socket_master, &prioridad_network, sizeof(int), MSG_NOSIGNAL);
-    if (bytes_sent <= 0) {
+    if (send(query_info_global->socket_master, &prioridad_network, sizeof(int), MSG_NOSIGNAL) != sizeof(int)) {
         log_error(logger, "Error al enviar prioridad");
+        printf("Error de conexión con el Master\n");
         return;
     }
     log_info(logger, "Prioridad enviada: %d", prioridad);
 
-    // INCREMENTAR CONTADOR DE QUERIES ENVIADAS
+    // Incrementar contador de queries enviadas
     contador_queries++;
     
     log_info(logger, "## Query enviada correctamente al Master");
     
-    // MOSTRAR MENSAJE CON CONTADOR
+    // Mostrar mensaje de éxito
     printf("\n");
     printf("╔════════════════════════════════════════════════╗\n");
     printf("║          QUERY ENVIADA EXITOSAMENTE            ║\n");
     printf("╠════════════════════════════════════════════════╣\n");
     printf("║ Archivo:   %-35s ║\n", archivo);
     printf("║ Prioridad: %-35d ║\n", prioridad);
-    printf("║                                               ║\n");
+    printf("║                                                ║\n");
     printf("║ Total de queries enviadas: %-19d ║\n", contador_queries);
     printf("╚════════════════════════════════════════════════╝\n");
     printf("\n");

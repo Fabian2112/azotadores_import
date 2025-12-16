@@ -748,18 +748,27 @@ void* handle_client(void* arg) {
 
 
 // Función auxiliar para enviar respuesta OK
-void enviar_ok(int socket_cliente) {
-    // Usar OP_OK (210) en lugar de 209 para consistencia
-    int codigo = htonl(OP_OK);  // 210 según conexion.h
-    send(socket_cliente, &codigo, sizeof(int), MSG_NOSIGNAL);
-    log_info(logger, "OP_OK enviado exitosamente (valor: %d, bytes: %zu)", OP_OK, sizeof(int));
+void enviar_ok(int socket) {
+    int cod_ok = htonl(OP_OK); // O 209 según tu protocolo
+    ssize_t bytes = send(socket, &cod_ok, sizeof(int), MSG_NOSIGNAL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error enviando OP_OK: %s", strerror(errno));
+    } else {
+        log_debug(logger, "OP_OK enviado (%d bytes)", (int)bytes);
+    }
 }
 
 // Función para enviar error
-void enviar_error(int socket_cliente) {
-    int codigo = htonl(OP_ERROR);  // 211 según conexion.h
-    send(socket_cliente, &codigo, sizeof(int), MSG_NOSIGNAL);
-    log_info(logger, "OP_ERROR enviado exitosamente (valor: %d)", OP_ERROR);
+void enviar_error(int socket) {
+    int cod_error = htonl(OP_ERROR); // O 210 según tu protocolo
+    ssize_t bytes = send(socket, &cod_error, sizeof(int), MSG_NOSIGNAL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error enviando OP_ERROR: %s", strerror(errno));
+    } else {
+        log_info(logger, "OP_ERROR enviado al Worker (%d bytes)", (int)bytes);
+    }
 }
 
 char* recibir_mensaje_error(int socket) {
@@ -929,4 +938,44 @@ t_list* recibir_paquete_mejorado(t_log* logger, int socket_cliente) {
     
     if (logger) log_info(logger, "✅ Paquete deserializado - %d elementos", list_size(elementos));
     return elementos;
+}
+
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <errno.h>
+
+ssize_t recv_con_deteccion_desalojo(
+    int socket_storage,
+    int socket_master,
+    void* buffer,
+    size_t size,
+    int flags
+) {
+    fd_set readfds;
+    FD_ZERO(&readfds);
+    FD_SET(socket_storage, &readfds);
+    FD_SET(socket_master, &readfds);
+
+    int max_fd = socket_storage > socket_master
+                    ? socket_storage
+                    : socket_master;
+
+    int ret = select(max_fd + 1, &readfds, NULL, NULL, NULL);
+
+    if (ret < 0) {
+        return -1;  // error real
+    }
+
+    // 📌 Si el Master habla → DESALOJO
+    if (FD_ISSET(socket_master, &readfds)) {
+        return 0;
+    }
+
+    // 📌 Si el Storage responde → continuar normal
+    if (FD_ISSET(socket_storage, &readfds)) {
+        return recv(socket_storage, buffer, size, flags);
+    }
+
+    return -1;
 }

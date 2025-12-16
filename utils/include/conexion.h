@@ -7,6 +7,7 @@
 #include <stdlib.h>         // malloc, free
 #include <fcntl.h>        // fcntl, O_NONBLOCK
 #include <stdint.h>
+#include <stdatomic.h>
 
 #include <commons/log.h>  // Necesario para t_log*
 #include <commons/collections/dictionary.h>
@@ -33,6 +34,8 @@
 #include <pthread.h>        // pthread_create, pthread_join
 #include <libgen.h>  // Para dirname()
 #include <dirent.h>
+#include <poll.h>
+#include <stddef.h>
 
 #include <errno.h>          // errno
 #include <limits.h>
@@ -52,12 +55,22 @@
 
 #define PORT 4444
 #define MAX_CLIENTS 10
+#define MAX_WORKERS 10
+#define OP_DESALOJAR_QUERY      400
+#define OP_ACK_DESALOJO         401
+#define OP_PC_DESALOJADO        402
+#define OP_ACK_PC_RECIBIDO      403
+#define OP_DESALOJO_COMPLETADO  404
+#define OP_DESALOJO_STORAGE     405
 
 #define BLOCK_FILENAME_FORMAT "block%04d.dat"
 #define METADATA_FILENAME "metadata.config"
 #define LOGICAL_BLOCKS_DIR "logical_blocks"
 #define PHYSICAL_BLOCKS_DIR "physical_blocks"
 #define FILES_DIR "files"
+
+#define MARKER_PC_TRANSFER 0xDEADBEEF  // Marca inicio de transferencia de PC
+#define ACK_PC_RECEIVED    0xACDCACDC  // Confirmación de recepción de PC
 
 
 // Variables compartidas
@@ -194,11 +207,16 @@ typedef enum
 
     RESULTADO_READ = 212,
     OP_PROGRAM_COUNTER = 300,
-    MENSAJE_LECTURA = 303,
+    MENSAJE_LECTURA = 301,
     QUERY_FINALIZADA = 304,
     DESALOJAR_QUERY = 305,
     EJECUTAR_QUERY = 306,
-    ERROR_EJECUCION = 307,
+    ERROR_EJECUCION = 303,
+    DESALOJO_CONFIRMADO = 308,
+    PAUSAR_WORKER = 309,
+    REANUDAR_WORKER = 310,
+    PC_ENVIADO = 311,
+    DESALOJO_COMPLETADO = 313,
     
     //Identificadores de módulos
     MENSAJE = 10,

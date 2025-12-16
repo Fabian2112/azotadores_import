@@ -15,16 +15,22 @@ int contador_worker_id_storage = 0;
 
 // Función segura para concatenar rutas
 static void safe_path_join(char *dest, size_t max, const char *fmt, ...) {
+    if (!dest || !fmt || max == 0) return;
+    
     va_list args;
     va_start(args, fmt);
-
+    
     int written = vsnprintf(dest, max, fmt, args);
-
+    
     va_end(args);
-
-    // Si se truncó — no es error, pero evita warnings y posibles usos incorrectos
+    
+    // Si se truncó, asegurar terminación nula
     if (written < 0 || (size_t)written >= max) {
         dest[max - 1] = '\0';
+        // Opcional: log warning si estamos en modo debug
+        #ifdef DEBUG
+        log_warning(logger, "Path truncado: buffer=%zu, needed=%d", max, written);
+        #endif
     }
 }
 
@@ -1177,6 +1183,12 @@ int initialize_fresh_storage(storage_t* storage) {
 int load_existing_storage(storage_t* storage) {
     log_info(logger, "Cargando storage existente...");
     
+    // DEBUG: Mostrar ruta actual
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd))) {
+        log_info(logger, "Directorio actual: %s", cwd);
+    }
+    
     // Verificar directorio raíz
     struct stat st = {0};
     if (stat(storage->root_path, &st) == -1) {
@@ -1184,56 +1196,146 @@ int load_existing_storage(storage_t* storage) {
         return -1;
     }
 
-    // Verificar longitud del root_path
-    size_t root_len = strlen(storage->root_path);
-    if (root_len >= MAX_PATH_LENGTH - 50) {
-        log_error(logger, "Root path demasiado largo: %s", storage->root_path);
+    // BUSCAR SUPERBLOCK EN DIFERENTES UBICACIONES
+    char* posibles_superblock_paths[] = {
+        "superblock.config",                      // Directorio actual
+        "../superblock.config",                   // Un nivel arriba
+        "../../superblock.config",                // Dos niveles arriba
+        "../../storage/superblock.config",        // Directorio storage
+        "../../../superblock.config",             // Tres niveles arriba
+        NULL
+    };
+    
+    char superblock_path[MAX_PATH_LENGTH * 2] = "";
+    t_config* superblock_config = NULL;
+    
+    // Intentar cada ubicación
+    for (int i = 0; posibles_superblock_paths[i] != NULL; i++) {
+        log_info(logger, "Buscando superblock en: %s", posibles_superblock_paths[i]);
+        
+        FILE* test_file = fopen(posibles_superblock_paths[i], "r");
+        if (test_file != NULL) {
+            fclose(test_file);
+            strncpy(superblock_path, posibles_superblock_paths[i], sizeof(superblock_path)-1);
+            log_info(logger, "✓ Superblock encontrado en: %s", superblock_path);
+            break;
+        }
+    }
+    
+    if (strlen(superblock_path) == 0) {
+        // Intentar construir path relativo a root_path usando safe_path_join
+        char built_path[MAX_PATH_LENGTH * 2];
+        safe_path_join(built_path, sizeof(built_path), "%s/superblock.config", storage->root_path);
+        
+        // Eliminar doble barra si existe
+        char* double_slash = strstr(built_path, "//");
+        if (double_slash) {
+            memmove(double_slash, double_slash + 1, strlen(double_slash));
+        }
+        
+        log_info(logger, "Intentando path construido: %s", built_path);
+        
+        FILE* test_file = fopen(built_path, "r");
+        if (test_file != NULL) {
+            fclose(test_file);
+            strncpy(superblock_path, built_path, sizeof(superblock_path)-1);
+            log_info(logger, "✓ Superblock encontrado en: %s", superblock_path);
+        }
+    }
+    
+    if (strlen(superblock_path) == 0) {
+        log_error(logger, "❌ No se pudo encontrar superblock.config en ninguna ubicación");
         return -1;
     }
     
     // Cargar configuración del superbloque
-    char superblock_path[MAX_PATH_LENGTH];
-    safe_path_join(superblock_path, sizeof(superblock_path), 
-                   "%s/superblock.config", storage->root_path);
-    
-    t_config* superblock_config = config_create(superblock_path);
-    if (superblock_config) {
-        storage->fs_size = config_get_int_value(superblock_config, "FS_SIZE");
-        storage->block_size = config_get_int_value(superblock_config, "BLOCK_SIZE");
-        storage->total_blocks = calculate_total_blocks(storage->fs_size, storage->block_size);
-        config_destroy(superblock_config);
-    } else {
-        log_error(logger, "No se pudo cargar superblock.config desde: %s", superblock_path);
+    superblock_config = config_create(superblock_path);
+    if (!superblock_config) {
+        log_error(logger, "❌ Error al cargar superblock.config desde: %s", superblock_path);
         return -1;
     }
+    
+    // Obtener valores del superblock
+    storage->fs_size = config_get_int_value(superblock_config, "FS_SIZE");
+    storage->block_size = config_get_int_value(superblock_config, "BLOCK_SIZE");
+    storage->total_blocks = calculate_total_blocks(storage->fs_size, storage->block_size);
+    
+    log_info(logger, "Configuración cargada: FS_SIZE=%zu, BLOCK_SIZE=%zu, TOTAL_BLOCKS=%zu", 
+             storage->fs_size, storage->block_size, storage->total_blocks);
+    
+    config_destroy(superblock_config);
     
     // ✅ CARGAR BITMAP EXISTENTE
-    char bitmap_path[MAX_PATH_LENGTH];
-    safe_path_join(bitmap_path, sizeof(bitmap_path), 
-                   "%s/bitmap.bin", storage->root_path);
+    char bitmap_path[MAX_PATH_LENGTH * 2] = "";
     
-    log_info(logger, "Cargando bitmap desde: %s", bitmap_path);
+    // Buscar bitmap en ubicaciones posibles
+    char* posibles_bitmap_paths[] = {
+        "bitmap.bin",
+        "../bitmap.bin", 
+        "../../bitmap.bin",
+        "../../storage/bitmap.bin",
+        NULL
+    };
     
-    if (access(bitmap_path, F_OK) == 0) {
-        storage->bitmap = bitmap_create(bitmap_path, storage->total_blocks);
-        if (!storage->bitmap) {
-            log_error(logger, "Error al cargar bitmap existente");
-            return -1;
+    bool bitmap_encontrado = false;
+    
+    for (int i = 0; posibles_bitmap_paths[i] != NULL; i++) {
+        if (access(posibles_bitmap_paths[i], F_OK) == 0) {
+            strncpy(bitmap_path, posibles_bitmap_paths[i], sizeof(bitmap_path)-1);
+            bitmap_encontrado = true;
+            log_info(logger, "✓ Bitmap encontrado en: %s", bitmap_path);
+            break;
         }
-        log_info(logger, "Bitmap cargado exitosamente con %zu bloques", storage->total_blocks);
-    } else {
-        log_error(logger, "Bitmap no encontrado: %s", bitmap_path);
+    }
+    
+    if (!bitmap_encontrado) {
+        // Construir path relativo usando safe_path_join
+        safe_path_join(bitmap_path, sizeof(bitmap_path), "%s/bitmap.bin", storage->root_path);
+        
+        // Eliminar doble barra
+        char* double_slash = strstr(bitmap_path, "//");
+        if (double_slash) {
+            memmove(double_slash, double_slash + 1, strlen(double_slash));
+        }
+        
+        if (access(bitmap_path, F_OK) == 0) {
+            bitmap_encontrado = true;
+            log_info(logger, "✓ Bitmap encontrado en: %s", bitmap_path);
+        }
+    }
+    
+    if (!bitmap_encontrado) {
+        log_error(logger, "❌ Bitmap no encontrado: %s", bitmap_path);
         return -1;
     }
-
-    // ✅ Cargar hash index desde archivo
-    char hash_index_path[MAX_PATH_LENGTH];
-    safe_path_join(hash_index_path, sizeof(hash_index_path), 
-                   "%s/blocks_hash_index.config", storage->root_path);
+    
+    // Crear bitmap desde archivo
+    storage->bitmap = bitmap_create(bitmap_path, storage->total_blocks);
+    if (!storage->bitmap) {
+        log_error(logger, "❌ Error al cargar bitmap existente");
+        return -1;
+    }
+    
+    log_info(logger, "✅ Bitmap cargado exitosamente con %zu bloques", storage->total_blocks);
+    
+    // ✅ Cargar hash index usando safe_path_join
+    char hash_index_path[MAX_PATH_LENGTH * 2];
+    safe_path_join(hash_index_path, sizeof(hash_index_path), "%s/blocks_hash_index.config", storage->root_path);
+    
+    // Eliminar doble barra
+    char* double_slash_hash = strstr(hash_index_path, "//");
+    if (double_slash_hash) {
+        memmove(double_slash_hash, double_slash_hash + 1, strlen(double_slash_hash));
+    }
     
     storage->blocks_hash_index = cargar_hash_index(hash_index_path);
     
-    log_info(logger, "Storage cargado exitosamente");
+    if (!storage->blocks_hash_index) {
+        log_warning(logger, "⚠️ No se pudo cargar blocks_hash_index, creando nuevo");
+        storage->blocks_hash_index = dictionary_create();
+    }
+    
+    log_info(logger, "✅ Storage cargado exitosamente");
     return 0;
 }
 
@@ -3188,8 +3290,7 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
     char* file_tag = recibir_string_del_worker(socket_cliente);
     if (!file_tag) {
         log_error(logger, "Error al recibir file_tag en READ");
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        enviar_error(socket_cliente); // ✅ ENVIAR ERROR
         return;
     }
 
@@ -3201,8 +3302,7 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
     if (bytes_recv <= 0) {
         log_error(logger, "Error al recibir número de página");
         free(file_tag);
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        enviar_error(socket_cliente); // ✅ ENVIAR ERROR
         return;
     }
     uint32_t pagina = ntohl(pagina_network);
@@ -3215,18 +3315,21 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
     char* separador = strchr(file_tag, ':');
     
     if (separador) {
-        *separador = '\0';
+        *separador = '\0'; // Terminador NULL para obtener filename
         filename = strdup(file_tag);
-        tag = strdup(separador + 1);
-        
-        if (strlen(tag) == 0) {
-            free(tag);
-            tag = strdup("BASE");
-        }
+        tag = strdup(separador + 1); // El tag es la parte después del separador
     } else {
+        // Si no hay separador, toda la cadena es el filename y el tag por defecto es BASE
         filename = strdup(file_tag);
         tag = strdup("BASE");
     }
+    
+    // Lógica de Tag vacío (si se envía "archivo:")
+    if (strlen(tag) == 0) {
+        free(tag);
+        tag = strdup("BASE");
+    }
+
     
     log_info(logger, "READ_PAGE parseado: filename='%s', tag='%s'", filename, tag);
     
@@ -3237,8 +3340,7 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
         free(filename);
         free(tag);
         free(file_tag);
-        int error = htonl(OP_ERROR);
-        send(socket_cliente, &error, sizeof(int), MSG_NOSIGNAL);
+        enviar_error(socket_cliente); // ✅ ENVIAR ERROR
         return;
     }
     
@@ -3249,48 +3351,58 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
     int result = storage_read_block(global_storage, filename, tag, pagina, 
                                     buffer, global_storage->block_size);
     
-    // MANEJAR DIFERENTES RESULTADOS
+    // ✅ MANEJO COMPLETO DE TODOS LOS CASOS CON RESPUESTA GARANTIZADA
     if (result == -2) {
-        // CASO ESPECIAL: Bloque fuera de límites - ENVIAR BLOQUE VACÍO
+        // CASO 1: Bloque fuera de límites - ENVIAR BLOQUE VACÍO
+        log_info(logger, "Bloque %u fuera de límites para %s:%s - enviando bloque vacío", 
+                pagina, filename, tag);
+        
         logging_bloque_logico_leido(query_id, filename, tag, pagina);
-        
-        // Enviar respuesta exitosa con bloque vacío
-        enviar_ok(socket_cliente);
-        
-        // Enviar el tamaño CORRECTO del bloque (16 bytes)
-        uint32_t size = global_storage->block_size; // Esto debería ser 16
-        uint32_t size_network = htonl(size);
-        
-        log_info(logger, "Enviando tamaño de bloque: %u bytes", size);
-        ssize_t sent_bytes = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
-        
-        if (sent_bytes <= 0) {
-            log_error(logger, "Error al enviar tamaño del bloque");
-        } else {
-            log_info(logger, "Tamaño enviado: %zd bytes", sent_bytes);
-        }
-        
-        // Enviar exactamente 'size' bytes de datos
-        sent_bytes = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
-        
-        if (sent_bytes != (ssize_t)size) {
-            log_error(logger, "Error al enviar datos del bloque: %zd de %u bytes enviados", 
-                     sent_bytes, size);
-        } else {
-            log_info(logger, "Bloque vacío enviado exitosamente: %u bytes", size);
-        }
-        
-    } else if (result != 0) {
-        // ... manejo de error ...
-    } else {
-        // ÉXITO - ENVIAR BLOQUE NORMAL (también corregir aquí)
-        log_info(logger, "Bloque %u de %s:%s leído exitosamente", pagina, filename, tag);
         
         // Enviar respuesta exitosa
         enviar_ok(socket_cliente);
         
-        // Enviar tamaño CORRECTO
-        uint32_t size = global_storage->block_size; // 16 bytes
+        // Enviar tamaño del bloque
+        uint32_t size = global_storage->block_size;
+        uint32_t size_network = htonl(size);
+        
+        log_info(logger, "Enviando bloque vacío: %u bytes", size);
+        ssize_t sent_bytes = send(socket_cliente, &size_network, sizeof(uint32_t), MSG_NOSIGNAL);
+        
+        if (sent_bytes <= 0) {
+            log_error(logger, "Error al enviar tamaño del bloque vacío");
+        }
+        
+        // Enviar datos (todos ceros)
+        sent_bytes = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
+        
+        if (sent_bytes != (ssize_t)size) {
+            log_error(logger, "Error al enviar datos del bloque vacío: %zd de %u bytes", 
+                     sent_bytes, size);
+        } else {
+            log_info(logger, "✅ Bloque vacío enviado exitosamente: %u bytes", size);
+        }
+        
+    } else if (result == -1) {
+        // CASO 2: ERROR GENERAL (archivo no existe, error de lectura, etc.)
+        log_error(logger, "❌ Error leyendo bloque %u de %s:%s", pagina, filename, tag);
+        
+        // ✅ CRUCIAL: ENVIAR OP_ERROR AL WORKER
+        enviar_error(socket_cliente);
+        
+        log_info(logger, "OP_ERROR enviado al Worker por archivo inexistente");
+        
+    } else if (result == 0) {
+        // CASO 3: ÉXITO - ENVIAR BLOQUE NORMAL
+        log_info(logger, "✅ Bloque %u de %s:%s leído exitosamente", pagina, filename, tag);
+        
+        logging_bloque_logico_leido(query_id, filename, tag, pagina);
+        
+        // Enviar respuesta exitosa
+        enviar_ok(socket_cliente);
+        
+        // Enviar tamaño
+        uint32_t size = global_storage->block_size;
         uint32_t size_network = htonl(size);
         
         log_info(logger, "Enviando tamaño de bloque: %u bytes", size);
@@ -3298,27 +3410,31 @@ void manejar_read_page(int socket_cliente, uint32_t query_id) {
         
         if (bytes_sent <= 0) {
             log_error(logger, "Error al enviar tamaño del buffer");
-        } else {
-            log_info(logger, "Tamaño del buffer enviado: %u bytes", size);
         }
         
-        // Enviar exactamente 'size' bytes
+        // Enviar datos
         bytes_sent = send(socket_cliente, buffer, size, MSG_NOSIGNAL);
         
         if (bytes_sent != (ssize_t)size) {
             log_error(logger, "Error al enviar datos del bloque: %zd de %u bytes", 
                      bytes_sent, size);
         } else {
-            log_info(logger, "Datos del bloque enviados exitosamente: %zd bytes", bytes_sent);
+            log_info(logger, "✅ Bloque enviado exitosamente: %zd bytes", bytes_sent);
         }
+        
+    } else {
+        // CASO 4: CÓDIGO DE ERROR DESCONOCIDO
+        log_error(logger, "❌ Código de error desconocido: %d", result);
+        enviar_error(socket_cliente); // ✅ ENVIAR ERROR
     }
     
+    // Limpieza
     free(buffer);
     free(filename);
     free(tag);
     free(file_tag);
 
-    log_info(logger, "READ_PAGE - Procesamiento completamente finalizado para página: %u", pagina);
+    log_info(logger, "READ_PAGE completado para página %u", pagina);
 }
 
 // TAG

@@ -7,10 +7,11 @@
 #define LOCK_QUERIES() pthread_mutex_lock(&mutex_queries)
 #define LOCK_WORKERS() pthread_mutex_lock(&mutex_workers)  
 #define LOCK_PLANIFICACION() pthread_mutex_lock(&mutex_planificacion)
-
+#define LOCK_DESALOJADAS() pthread_mutex_lock(&mutex_desalojadas)
 #define UNLOCK_QUERIES() pthread_mutex_unlock(&mutex_queries)
 #define UNLOCK_WORKERS() pthread_mutex_unlock(&mutex_workers)
 #define UNLOCK_PLANIFICACION() pthread_mutex_unlock(&mutex_planificacion)
+#define UNLOCK_DESALOJADAS() pthread_mutex_unlock(&mutex_desalojadas)
 
 
 // ==================== ESTRUCTURAS ====================
@@ -33,6 +34,7 @@ typedef struct {
     int64_t tiempo_ingreso_ready;
     bool cancelada;
     int ciclos_en_ready;
+    bool en_desalojo;
 } t_query;
 
 typedef struct {
@@ -41,7 +43,9 @@ typedef struct {
     int socket_worker;
     bool ocupado;
     bool conectado;
+    bool en_desalojo;
     int query_actual;
+    pthread_t thread_principal;
 } t_worker;
 
 typedef struct {
@@ -55,6 +59,32 @@ typedef struct {
     int socket_cliente;
     op_code tipo_modulo;
 } t_args_hilo;
+
+// Estructura para queries desalojadas (guardar contexto)
+typedef struct {
+    t_query* query;
+    int pc_guardado;
+    time_t timestamp_desalojo;
+    char* motivo;
+} t_query_desalojada;
+
+typedef enum {
+    DESALOJO_IDLE,
+    DESALOJO_INICIADO,
+    DESALOJO_ESPERANDO_PC,
+    DESALOJO_PC_RECIBIDO,
+} t_estado_desalojo;
+
+// Estructura para contexto de desalojo
+typedef struct {
+    int worker_id;
+    int query_id;
+    uint32_t pc_guardado;
+    t_estado_desalojo estado;
+    bool pc_valido;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond_pc_recibido;
+} t_contexto_desalojo;
 
 // ==================== VARIABLES GLOBALES ====================
 
@@ -70,6 +100,20 @@ extern pthread_mutex_t mutex_workers;
 extern pthread_mutex_t mutex_planificacion;
 extern pthread_t hilo_aging;
 extern bool sistema_activo;
+extern t_list* lista_queries_desalojadas;
+extern pthread_mutex_t mutex_desalojadas;
+static pthread_mutex_t mutex_pausa_worker_thread = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond_reanudar_worker_thread = PTHREAD_COND_INITIALIZER;
+extern bool pausa_workers_activa[MAX_WORKERS];  // En lugar de pausar_lectura_worker[]
+
+// Declarar array global de contextos de desalojo
+extern t_contexto_desalojo contextos_desalojo[MAX_WORKERS];
+
+// Declarar funciones
+void pausar_lectura_worker(int worker_id, bool pausar);
+bool esta_worker_pausado(int worker_id);
+void esperar_pausa_worker(int worker_id, int timeout_ms);
+
 
 // ==================== CONFIGURACIÓN ====================
 
@@ -92,7 +136,7 @@ void* proceso_aging(void* args);
 
 void planificar_siguiente_query(void);
 void enviar_query_a_worker(t_query* query, t_worker* worker);
-void desalojar_query_de_worker(t_worker* worker, const char* motivo);
+bool desalojar_query_de_worker(t_worker* worker, const char* motivo);
 t_worker* obtener_worker_libre(void);
 t_worker* seleccionar_worker_prioridades(t_query* query_nueva);
 t_worker* obtener_worker_con_menor_prioridad(void);
@@ -121,11 +165,13 @@ t_worker* crear_worker(int socket_worker);
 void agregar_worker(t_worker* worker);
 void eliminar_worker(t_worker* worker);
 t_worker* buscar_worker_por_id(int worker_id);
+void procesar_resultado_read_con_elementos(t_worker* worker, t_list* elementos);
 void procesar_mensajes_worker(t_worker* worker);
 void procesar_lectura_worker(t_log* logger, t_worker* worker, void* buffer);
 void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
 void manejar_desconexion_worker_inmediata(t_worker* worker);
+//void pausar_lectura_worker(int worker_id, bool pausar);
 
 // ==================== COMUNICACIÓN ====================
 

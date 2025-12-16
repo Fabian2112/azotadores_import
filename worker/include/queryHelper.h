@@ -23,9 +23,14 @@ typedef enum {
     ERROR_NO_CRITICO    // Continúa la ejecución
 } t_tipo_error;
 
+extern bool query_en_ejecucion;
+
 // Declaraciones de funciones
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc);
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket);
 bool ejecutar_END(uint32_t id);
+
+void actualizar_pc_seguro(uint32_t nuevo_pc);
+uint32_t obtener_pc_seguro(void);
 
 #endif
