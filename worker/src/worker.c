@@ -358,10 +358,14 @@ void bucle_escuchar_master(void) {
                     break;
                 }
 
+                int queryid;
                 t_query query;
+
                 // Elemento 0: query id
                 void* el0 = list_get(elementos, 0);
-                memcpy(&query.id, el0, sizeof(int));
+                memcpy(&queryid, el0, sizeof(int));  // CORRECCIÓN: Usar &queryid
+
+                query.id = queryid + 1;  // Sumar 1 según lo solicitado
 
                 // Elemento 1: pc
                 void* el1 = list_get(elementos, 1);
