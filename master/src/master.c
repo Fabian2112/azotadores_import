@@ -1808,14 +1808,14 @@ void logging_desconexion_worker(t_worker* worker, int query_id) {
 
 void logging_envio_query(t_query* query, int worker_id) {
     printf("\n");
-    printf("╔════════════════════════════════════════════════╗\n");
-    printf("║            QUERY ENVIADA A WORKER              ║\n");
-    printf("╠════════════════════════════════════════════════╣\n");
-    printf("║ Query ID:      %-31d ║\n", query->query_id);
-    printf("║ Worker ID:     %-31d ║\n", worker_id);
-    printf("║ Prioridad:     %-31d ║\n", query->prioridad);
-    printf("║ Estado:        %-31s ║\n", "READY → EXEC");
-    printf("╚════════════════════════════════════════════════╝\n");
+    printf("════════════════════════════════════════════════\n");
+    printf("            QUERY ENVIADA A WORKER              \n");
+    printf("════════════════════════════════════════════════\n");
+    printf(" Query ID:      %-31d \n", query->query_id);
+    printf(" Worker ID:     %-31d \n", worker_id);
+    printf(" Prioridad:     %-31d \n", query->prioridad);
+    printf(" Estado:        %-31s \n", "READY → EXEC");
+    printf("════════════════════════════════════════════════\n");
     printf("\n");
     
     log_info(logger, "## Se envía la Query %d (%d) al Worker %d",
@@ -1824,16 +1824,16 @@ void logging_envio_query(t_query* query, int worker_id) {
 
 void logging_desalojo_query(t_query* query, int worker_id, const char* motivo) {
     printf("\n");
-    printf("╔════════════════════════════════════════════════╗\n");
-    printf("║              QUERY DESALOJADA                  ║\n");
-    printf("╠════════════════════════════════════════════════╣\n");
-    printf("║ Query ID:      %-31d ║\n", query->query_id);
-    printf("║ Worker ID:     %-31d ║\n", worker_id);
-    printf("║ Prioridad:     %-31d ║\n", query->prioridad);
-    printf("║ PC guardado:   %-31d ║\n", query->pc);
-    printf("║ Motivo:        %-31s ║\n", motivo);
-    printf("║ Estado:        %-31s ║\n", "EXEC → READY");
-    printf("╚════════════════════════════════════════════════╝\n");
+    printf("════════════════════════════════════════════════\n");
+    printf("              QUERY DESALOJADA                  \n");
+    printf("════════════════════════════════════════════════\n");
+    printf(" Query ID:      %-31d \n", query->query_id);
+    printf(" Worker ID:     %-31d \n", worker_id);
+    printf(" Prioridad:     %-31d \n", query->prioridad);
+    printf(" PC guardado:   %-31d \n", query->pc);
+    printf(" Motivo:        %-31s \n", motivo);
+    printf(" Estado:        %-31s \n", "EXEC → READY");
+    printf("════════════════════════════════════════════════\n");
     printf("\n");
     
     log_info(logger, "## Se desaloja la Query %d (%d) del Worker %d - Motivo: %s",
