@@ -19,6 +19,16 @@ typedef struct {
     char* path;
 } t_query;
 
+
+
+typedef enum {
+    RECV_SUCCESS = 0,      // Datos recibidos correctamente
+    RECV_DISCONNECTED = -1, // Conexión cerrada
+    RECV_ERROR = -2,       // Error de red/socket
+    RECV_INTERRUPTED = -3   // Interrumpido por desalojo
+} recv_result_t;
+
+
 typedef struct {
     pthread_mutex_t mutex;
     pthread_cond_t cond_desalojo;      // Para esperar fin de desalojo
@@ -118,6 +128,7 @@ bool ejecutar_END(uint32_t id);
 
 
 // FUNCIONES AUXILIARES
+t_buffer* recibir_pagina_storage_interruptible(t_log* logger, int socket);
 t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
 #endif // WORKER_H

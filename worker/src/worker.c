@@ -16,7 +16,46 @@ int query_actual_id = -1;
 // Estado thread-safe del worker
 t_worker_state* worker_state = NULL;
 
+
+
+
 // GESTIÓN DE ESTADO THREAD-SAFE
+
+
+recv_result_t recv_con_verificacion_desalojo(int socket, void* buffer, size_t size) {
+    while (1) {
+        // 1. Verificar desalojo ANTES de intentar recv
+        pthread_mutex_lock(&worker_state->mutex);
+        bool debe_desalojar = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (debe_desalojar) {
+            log_warning(logger, "⚠️ Recv interrumpido por desalojo");
+            return RECV_INTERRUPTED;
+        }
+        
+        // 2. Intentar recv NO BLOQUEANTE
+        ssize_t bytes = recv(socket, buffer, size, MSG_DONTWAIT);
+        
+        if (bytes > 0) {
+            return RECV_SUCCESS;
+        } else if (bytes == 0) {
+            return RECV_DISCONNECTED;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            // No hay datos - esperar brevemente con yield
+            // NOTA: Esto es aceptable porque:
+            // - Se verifica desalojo en cada iteración
+            // - sched_yield() es más eficiente que usleep(1000)
+            // - El loop termina rápidamente cuando hay datos o desalojo
+            sched_yield();
+            continue;
+        } else {
+            return RECV_ERROR;
+        }
+    }
+}
+
+
 void worker_state_init(void) {
     worker_state = malloc(sizeof(t_worker_state));
     pthread_mutex_init(&worker_state->mutex, NULL);
@@ -1318,6 +1357,104 @@ bool recibir_respuesta_storage_simple_interruptible(t_log* logger, int socket) {
         log_error(logger, "Código de respuesta desconocido: %d", respuesta);
         return false;
     }
+}
+
+t_buffer* recibir_pagina_storage_interruptible(t_log* logger, int socket) {
+    // Verificación inicial
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "⚠️ Recepción cancelada por desalojo");
+        return NULL;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // 1. Recibir código de operación
+    int cod_op_network;
+    recv_result_t result = recv_con_verificacion_desalojo(socket, &cod_op_network, sizeof(int));
+    
+    if (result == RECV_INTERRUPTED) {
+        return NULL; // Desalojo - salir limpiamente
+    } else if (result != RECV_SUCCESS) {
+        log_error(logger, "Error al recibir código OP del Storage");
+        return NULL;
+    }
+    
+    int cod_op = ntohl(cod_op_network);
+    log_info(logger, "Storage respondió con código: %d", cod_op);
+    
+    if (cod_op == OP_ERROR) {
+        log_warning(logger, "Storage respondió con error");
+        return NULL;
+    }
+    
+    // 2. Recibir tamaño
+    uint32_t size_network;
+    result = recv_con_verificacion_desalojo(socket, &size_network, sizeof(uint32_t));
+    
+    if (result == RECV_INTERRUPTED) {
+        return NULL;
+    } else if (result != RECV_SUCCESS) {
+        log_error(logger, "Error al recibir tamaño del buffer");
+        return NULL;
+    }
+    
+    uint32_t size = ntohl(size_network);
+    log_info(logger, "Tamaño de página: %u bytes", size);
+    
+    if (size == 0 || size > 1000000) {
+        log_error(logger, "Tamaño inválido: %u bytes", size);
+        return NULL;
+    }
+    
+    // 3. Recibir datos
+    t_buffer* buffer = malloc(sizeof(t_buffer));
+    if (!buffer) return NULL;
+    
+    buffer->size = size;
+    buffer->stream = malloc(size);
+    if (!buffer->stream) {
+        free(buffer);
+        return NULL;
+    }
+    
+    // Recibir en chunks para verificar desalojo
+    uint32_t bytes_recibidos = 0;
+    while (bytes_recibidos < size) {
+        // Verificar desalojo antes de cada chunk
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "⚠️ Recepción de datos interrumpida por desalojo");
+            free(buffer->stream);
+            free(buffer);
+            return NULL;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        uint32_t bytes_restantes = size - bytes_recibidos;
+        uint32_t chunk_size = (bytes_restantes > 4096) ? 4096 : bytes_restantes;
+        
+        result = recv_con_verificacion_desalojo(socket, 
+                                                (char*)buffer->stream + bytes_recibidos, 
+                                                chunk_size);
+        
+        if (result == RECV_INTERRUPTED) {
+            free(buffer->stream);
+            free(buffer);
+            return NULL;
+        } else if (result != RECV_SUCCESS) {
+            log_error(logger, "Error al recibir chunk de datos");
+            free(buffer->stream);
+            free(buffer);
+            return NULL;
+        }
+        
+        bytes_recibidos += chunk_size;
+    }
+    
+    log_info(logger, "Página recibida exitosamente: %u bytes", size);
+    return buffer;
 }
 
 // Función para recibir página del Storage (para READ/WRITE)

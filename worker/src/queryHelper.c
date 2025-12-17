@@ -120,142 +120,6 @@ static void enviar_pc_a_storage_interruptible(uint32_t pc, int socket) {
 }
 
 
-// FUNCIONES DE EJECUCION
-bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
-    // Chequeo adicional al inicio de cada instrucción
-    if (worker_state_debe_desalojar()) {
-        log_warning(logger, "Desalojo detectado al iniciar instrucción PC=%u", pc);
-        return false; // Detener ejecución
-    }
-
-    if (!line || strlen(line) == 0) return true;
-
-    char* copia = strdup(line);
-    char* token = strtok(copia, " ");
-    if (!token) {
-        free(copia);
-        return true;
-    }
-
-    t_query_instruccion inst = instruccion_from_string(token);
-    
-    char* arg1 = strtok(NULL, " ");
-    char* arg2 = strtok(NULL, " ");
-    char* arg3 = strtok(NULL, " ");
-
-    bool resultado = true;
-    bool es_critica = false;
-    
-    switch (inst) {
-        case QUERY_INST_CREATE:
-            if (arg1) {
-                resultado = ejecutar_CREATE(id, arg1);
-                es_critica = true;
-            } else {
-                log_error(logger, "CREATE requiere parámetro file:tag");
-                resultado = false;
-                es_critica = true;
-            }
-            break;
-            
-        case QUERY_INST_TRUNCATE:
-            if (arg1 && arg2) {
-                resultado = ejecutar_TRUNCATE(id, arg1, arg2);
-            } else {
-                log_error(logger, "TRUNCATE requiere 2 parámetros");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_WRITE:
-            if (arg1 && arg2 && arg3) {
-                resultado = ejecutar_WRITE(id, arg1, arg2, arg3);
-            } else {
-                log_error(logger, "WRITE requiere 3 parámetros");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_READ:
-            if (arg1 && arg2 && arg3) {
-                resultado = ejecutar_READ(id, arg1, arg2, arg3);
-                es_critica = false; // READ no detiene la query
-            } else {
-                log_error(logger, "READ requiere 3 parámetros");
-                resultado = false;
-                es_critica = false;
-            }
-            break;
-            
-        case QUERY_INST_TAG:
-            if (arg1 && arg2) {
-                resultado = ejecutar_TAG(id, arg1, arg2);
-            } else {
-                log_error(logger, "TAG requiere 2 parámetros");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_COMMIT:
-            if (arg1) {
-                resultado = ejecutar_COMMIT(id, arg1);
-            } else {
-                log_error(logger, "COMMIT requiere parámetro");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_FLUSH:
-            if (arg1) {
-                resultado = ejecutar_FLUSH(id, arg1);
-            } else {
-                log_error(logger, "FLUSH requiere parámetro");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_DELETE:
-            if (arg1) {
-                resultado = ejecutar_DELETE(id, arg1);
-            } else {
-                log_error(logger, "DELETE requiere parámetro");
-                resultado = false;
-            }
-            break;
-            
-        case QUERY_INST_END:
-            ejecutar_END(id);
-            resultado = true;
-            break;
-            
-        default:
-            log_error(logger, "Instrucción desconocida: %s", line);
-            resultado = false;
-            break;
-    }
-
-    free(copia);
-
-    // Solo detener si es operación crítica que falló
-    if (!resultado && es_critica) {
-        log_error(logger, "Error crítico en PC=%u - Abortando query", pc);
-        return false;
-    }
-
-    if (!resultado) {
-        log_warning(logger, "Operación no ejecutada en PC=%u, continuando", pc);
-    }
-
-    return true;
-}
-
-void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
-    t_paquete* paquete = crear_paquete(codigo, logger);
-    agregar_a_paquete(paquete, buffer, size);
-    enviar_paquete(paquete, socket);
-    eliminar_paquete(paquete);
-}
-
 bool puede_enviar_a_master(void) {
     pthread_mutex_lock(&worker_state->mutex);
     
@@ -270,6 +134,7 @@ bool puede_enviar_a_master(void) {
     
     return puede;
 }
+
 
 // Función auxiliar para enviar resultado READ al Master
 void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, 
@@ -363,6 +228,298 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag,
     
     log_info(logger, "✅ Resultado READ enviado al Master - Query %u", query_id);
     
+    eliminar_paquete(paquete);
+}
+
+
+
+static bool ejecutar_READ_mejorado(uint32_t id, char* file_tag, 
+                                   char* direccion_str, char* size_str) {
+    uint32_t direccion = (uint32_t)atoi(direccion_str);
+    uint32_t size_solicitado = (uint32_t)atoi(size_str);
+
+    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u", 
+             id, file_tag, direccion, size_solicitado);
+
+    // Verificación inicial
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "READ cancelado por desalojo - Query %u", id);
+        return true; // No es error crítico
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+
+    // Calcular bloques
+    uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
+    uint32_t offset_inicial = direccion % WORKER_BLOCK_SIZE;
+    uint32_t direccion_final = direccion + size_solicitado - 1;
+    uint32_t bloque_final = direccion_final / WORKER_BLOCK_SIZE;
+    
+    log_info(logger, "READ: bloques %u-%u, offset=%u", 
+             bloque_inicial, bloque_final, offset_inicial);
+
+    char* buffer_completo = malloc(size_solicitado + 1);
+    if (!buffer_completo) {
+        log_error(logger, "Error al allocar buffer");
+        return true; // No crítico
+    }
+    memset(buffer_completo, 0, size_solicitado + 1);
+
+    uint32_t total_bytes_leidos = 0;
+    uint32_t bytes_restantes = size_solicitado;
+    bool lectura_exitosa = true;
+
+    // Leer cada bloque
+    for (uint32_t bloque_actual = bloque_inicial; 
+         bloque_actual <= bloque_final && bytes_restantes > 0; 
+         bloque_actual++) {
+
+        // ✅ VERIFICACIÓN DE DESALOJO ANTES DE CADA BLOQUE
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "⚠️ READ interrumpido por desalojo en bloque %u", bloque_actual);
+            
+            // Enviar resultado parcial si hay datos
+            if (total_bytes_leidos > 0) {
+                enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+            }
+            
+            free(buffer_completo);
+            return true; // Salir limpiamente
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        uint32_t offset_en_bloque = (bloque_actual == bloque_inicial) ? offset_inicial : 0;
+        uint32_t bytes_posibles = WORKER_BLOCK_SIZE - offset_en_bloque;
+        uint32_t bytes_a_leer = (bytes_restantes < bytes_posibles) ? 
+                                bytes_restantes : bytes_posibles;
+
+        // Solicitar bloque
+        int cod_op_network = htonl(OP_READ);
+        if (send(socket_storage, &cod_op_network, sizeof(int), MSG_NOSIGNAL) <= 0) {
+            // Verificar si fue por desalojo
+            pthread_mutex_lock(&worker_state->mutex);
+            bool desalojo = worker_state->debe_desalojar;
+            pthread_mutex_unlock(&worker_state->mutex);
+            
+            if (desalojo) {
+                log_warning(logger, "⚠️ Send interrumpido por desalojo");
+                free(buffer_completo);
+                return true;
+            }
+            
+            log_error(logger, "Error al enviar OP_READ");
+            lectura_exitosa = false;
+            break;
+        }
+
+        // Enviar file_tag y número de bloque
+        uint32_t tam_tag_network = htonl(strlen(file_tag) + 1);
+        send(socket_storage, &tam_tag_network, sizeof(uint32_t), MSG_NOSIGNAL);
+        send(socket_storage, file_tag, strlen(file_tag) + 1, MSG_NOSIGNAL);
+        
+        uint32_t bloque_network = htonl(bloque_actual);
+        send(socket_storage, &bloque_network, sizeof(uint32_t), MSG_NOSIGNAL);
+
+        // ✅ RECIBIR CON VERIFICACIÓN DE DESALOJO
+        t_buffer* bloque_buffer = recibir_pagina_storage_interruptible(logger, socket_storage);
+        
+        if (!bloque_buffer) {
+            // Verificar si fue por desalojo
+            pthread_mutex_lock(&worker_state->mutex);
+            bool desalojo = worker_state->debe_desalojar;
+            pthread_mutex_unlock(&worker_state->mutex);
+            
+            if (desalojo) {
+                log_warning(logger, "⚠️ Recepción interrumpida por desalojo");
+                free(buffer_completo);
+                return true; // Salir limpiamente
+            }
+            
+            log_error(logger, "Error al recibir bloque %u", bloque_actual);
+            lectura_exitosa = false;
+            break;
+        }
+
+        // Copiar datos
+        uint32_t bytes_disponibles = bloque_buffer->size - offset_en_bloque;
+        uint32_t bytes_a_copiar = (bytes_disponibles < bytes_a_leer) ? 
+                                 bytes_disponibles : bytes_a_leer;
+
+        memcpy(buffer_completo + total_bytes_leidos, 
+               (char*)bloque_buffer->stream + offset_en_bloque, 
+               bytes_a_copiar);
+        
+        total_bytes_leidos += bytes_a_copiar;
+        bytes_restantes -= bytes_a_copiar;
+
+        free(bloque_buffer->stream);
+        free(bloque_buffer);
+    }
+
+    // Verificación final antes de enviar resultado
+    pthread_mutex_lock(&worker_state->mutex);
+    bool cancelar = worker_state->cancelar_envios || worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (cancelar) {
+        log_warning(logger, "⚠️ Resultado READ cancelado por desalojo");
+        free(buffer_completo);
+        return true;
+    }
+
+    // Enviar resultado
+    if (lectura_exitosa && total_bytes_leidos > 0) {
+        buffer_completo[total_bytes_leidos] = '\0';
+        enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+    } else {
+        char resultado_vacio[1] = {'\0'};
+        enviar_resultado_read_a_master(id, file_tag, resultado_vacio, 0);
+    }
+    
+    free(buffer_completo);
+    return true; // Siempre continuar
+}
+
+
+
+// FUNCIONES DE EJECUCION
+bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
+    // Chequeo adicional al inicio de cada instrucción
+    if (worker_state_debe_desalojar()) {
+        log_warning(logger, "Desalojo detectado al iniciar instrucción PC=%u", pc);
+        return false; // Detener ejecución
+    }
+
+    if (!line || strlen(line) == 0) return true;
+
+    char* copia = strdup(line);
+    char* token = strtok(copia, " ");
+    if (!token) {
+        free(copia);
+        return true;
+    }
+
+    t_query_instruccion inst = instruccion_from_string(token);
+    
+    char* arg1 = strtok(NULL, " ");
+    char* arg2 = strtok(NULL, " ");
+    char* arg3 = strtok(NULL, " ");
+
+    bool resultado = true;
+    bool es_critica = false;
+    
+    switch (inst) {
+        case QUERY_INST_CREATE:
+            if (arg1) {
+                resultado = ejecutar_CREATE(id, arg1);
+                es_critica = true;
+            } else {
+                log_error(logger, "CREATE requiere parámetro file:tag");
+                resultado = false;
+                es_critica = true;
+            }
+            break;
+            
+        case QUERY_INST_TRUNCATE:
+            if (arg1 && arg2) {
+                resultado = ejecutar_TRUNCATE(id, arg1, arg2);
+            } else {
+                log_error(logger, "TRUNCATE requiere 2 parámetros");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_WRITE:
+            if (arg1 && arg2 && arg3) {
+                resultado = ejecutar_WRITE(id, arg1, arg2, arg3);
+            } else {
+                log_error(logger, "WRITE requiere 3 parámetros");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_READ:
+            if (arg1 && arg2 && arg3) {
+                resultado = ejecutar_READ_mejorado(id, arg1, arg2, arg3);
+                es_critica = false; // READ no detiene la query
+            } else {
+                log_error(logger, "READ requiere 3 parámetros");
+                resultado = false;
+                es_critica = false;
+            }
+            break;
+            
+        case QUERY_INST_TAG:
+            if (arg1 && arg2) {
+                resultado = ejecutar_TAG(id, arg1, arg2);
+            } else {
+                log_error(logger, "TAG requiere 2 parámetros");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_COMMIT:
+            if (arg1) {
+                resultado = ejecutar_COMMIT(id, arg1);
+            } else {
+                log_error(logger, "COMMIT requiere parámetro");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_FLUSH:
+            if (arg1) {
+                resultado = ejecutar_FLUSH(id, arg1);
+            } else {
+                log_error(logger, "FLUSH requiere parámetro");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_DELETE:
+            if (arg1) {
+                resultado = ejecutar_DELETE(id, arg1);
+            } else {
+                log_error(logger, "DELETE requiere parámetro");
+                resultado = false;
+            }
+            break;
+            
+        case QUERY_INST_END:
+            ejecutar_END(id);
+            resultado = true;
+            break;
+            
+        default:
+            log_error(logger, "Instrucción desconocida: %s", line);
+            resultado = false;
+            break;
+    }
+
+    free(copia);
+
+    // Solo detener si es operación crítica que falló
+    if (!resultado && es_critica) {
+        log_error(logger, "Error crítico en PC=%u - Abortando query", pc);
+        return false;
+    }
+
+    if (!resultado) {
+        log_warning(logger, "Operación no ejecutada en PC=%u, continuando", pc);
+    }
+
+    return true;
+}
+
+void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket) {
+    t_paquete* paquete = crear_paquete(codigo, logger);
+    agregar_a_paquete(paquete, buffer, size);
+    enviar_paquete(paquete, socket);
     eliminar_paquete(paquete);
 }
 
@@ -549,6 +706,7 @@ bool ejecutar_READ_interruptible(uint32_t id, char* file_tag, char* direccion_st
     // Resto del código normal...
     return ejecutar_READ(id, file_tag, direccion_str, size_str);
 }
+
 
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
     uint32_t direccion = (uint32_t)atoi(direccion_str);
