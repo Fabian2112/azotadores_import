@@ -506,6 +506,7 @@ void ejecutar_query(t_query* q) {
     size_t len = 0;
     uint32_t pc = q->pc;
     bool query_exitosa = true;
+    bool end_encontrado = false;
 
     // Notificar inicio de query al Master
     enviar_notificacion_lectura_master(q->id);
@@ -513,7 +514,8 @@ void ejecutar_query(t_query* q) {
     log_info(logger, "## Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
 
     while (getline(&line, &len, file) != -1) {
-        line[strcspn(line, "\n")] = '\0';
+        // Soportar archivos con finales de línea LF o CRLF
+        line[strcspn(line, "\r\n")] = '\0';
         
         // Ignorar líneas vacías y comentarios
         if (strlen(line) == 0 || line[0] == '#') continue;
@@ -529,6 +531,12 @@ void ejecutar_query(t_query* q) {
                 query_exitosa = false;
                 break;
             }
+
+            // Si se ejecutó END, no seguir leyendo el archivo
+            if (strcmp(line, "END") == 0) {
+                end_encontrado = true;
+                break;
+            }
             
             log_info(logger, "## Query %u: - Instrucción procesada: %s", q->id, line);
         }
@@ -541,8 +549,10 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        // Enviar END normal al master
-        ejecutar_END(q->id);
+        // Enviar END solo si el archivo no lo contenía
+        if (!end_encontrado) {
+            ejecutar_END(q->id);
+        }
     } else {
         log_error(logger, "## Query %u: Finalizada con errores críticos.", q->id);
         // Ya se envió el error durante la ejecución
