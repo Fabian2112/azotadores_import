@@ -17,10 +17,40 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag);
 static bool ejecutar_DELETE(uint32_t id, char* file_tag);
 
 static t_query_instruccion instruccion_from_string(const char* str);
+static bool flush_paginas_modificadas_en_memoria(const char* file_tag);
 
 uint32_t current_pc = 0;
 
 // FUNCIONES AUXILIARES
+
+static bool flush_paginas_modificadas_en_memoria(const char* file_tag) {
+    if (!memoria || !file_tag) return true;
+
+    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
+    if (!tabla) return true;
+
+    bool ok = true;
+    int total_paginas = list_size(tabla->paginas);
+
+    for (int i = 0; i < total_paginas; i++) {
+        t_pagina* pag = list_get(tabla->paginas, i);
+
+        if (!pag || !pag->presente || !pag->modificada) {
+            continue;
+        }
+
+        void* marco_ptr = memory_get_marco_ptr(pag->marco);
+        bool write_ok = storage_escribir_pagina(file_tag, pag->nro_pagina, marco_ptr, memoria->tam_pagina);
+
+        if (write_ok) {
+            pag->modificada = false;
+        } else {
+            ok = false;
+        }
+    }
+
+    return ok;
+}
 
 static t_query_instruccion instruccion_from_string(const char* str) {
     if (strcmp(str, "CREATE") == 0) return QUERY_INST_CREATE;
@@ -733,45 +763,12 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     
     log_info(logger, "FLUSH parseado: filename='%s', tag='%s'", filename, tag);
 
-    // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
-    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
-    
-    if (!tabla) {
-        log_warning(logger, "FLUSH: no existe tabla para %s", file_tag);
-        // Igual continuar flujo estándar, no es error
-    } else {
-        int total_paginas = list_size(tabla->paginas);
-        log_info(logger, "FLUSH: tabla %s tiene %d páginas", file_tag, total_paginas);
-
-        for (int i = 0; i < total_paginas; i++) {
-            t_pagina* pag = list_get(tabla->paginas, i);
-
-            if (pag->presente && pag->modificada) {
-                log_info(logger, "FLUSH: enviando página modificada %s:%u al Storage",
-                         file_tag, pag->nro_pagina);
-
-                void* marco_ptr = memory_get_marco_ptr(pag->marco);
-
-                // Enviar página al Storage
-                bool ok = storage_escribir_pagina(file_tag, pag->nro_pagina,
-                                                  marco_ptr, memoria->tam_pagina);
-
-                // Sólo limpiar el bit M si realmente persistió
-                if (ok) {
-                    pag->modificada = false;
-                    log_info(logger, "FLUSH: página %s:%u persistida (modificada=false)",
-                             file_tag, pag->nro_pagina);
-                } else {
-                    log_error(logger, "FLUSH: fallo al persistir página %s:%u (se mantiene modificada=true)",
-                              file_tag, pag->nro_pagina);
-                }
-            }
-        }
-    }
-
-
-    // ENVIAR PC
+    // Enviar PC antes de emitir OP_WRITE (para que el Storage asocie logs a la query)
     enviar_pc_a_storage(current_pc, socket_storage);
+
+    // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
+    (void)flush_paginas_modificadas_en_memoria(file_tag);
+
 
     // Enviar código de operación
     int cod_op = htonl(OP_FLUSH);
@@ -811,8 +808,13 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     
     log_info(logger, "COMMIT parseado: filename='%s', tag='%s'", filename, tag);
 
-    // ENVIAR PC
+    // ENVIAR PC antes de persistir y commitear
     enviar_pc_a_storage(current_pc, socket_storage);
+
+    // Asegurar persistencia de páginas modificadas antes del COMMIT
+    if (!flush_paginas_modificadas_en_memoria(file_tag)) {
+        log_warning(logger, "COMMIT: hubo errores persistiendo páginas modificadas de %s antes del commit", file_tag);
+    }
 
     // Enviar código de operación
     int cod_op = htonl(OP_COMMIT);
@@ -894,6 +896,11 @@ static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     log_info(logger, "TAG parseado: %s -> %s", origen_completo, destino_completo);
 
     enviar_pc_a_storage(current_pc, socket_storage);
+
+    // Asegurar que el tag origen esté persistido antes de pedirle al Storage que lo copie
+    if (!flush_paginas_modificadas_en_memoria(origen_completo)) {
+        log_warning(logger, "TAG: hubo errores persistiendo páginas modificadas de %s antes de TAG", origen_completo);
+    }
 
     int cod_op = htonl(OP_TAG);
     if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
