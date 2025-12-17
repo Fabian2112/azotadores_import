@@ -93,8 +93,12 @@ void* memory_leer(const char* file_tag, uint32_t nro_pagina) {
     // PAGE FAULT → cargar página
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en lectura (%s, pag=%u)", file_tag, nro_pagina);
-        // Aquí se invocará luego a memory_cargar_pagina()
-        memory_cargar_pagina(file_tag, nro_pagina, NULL);
+        t_buffer* buffer = storage_solicitar_pagina(file_tag, nro_pagina);
+        memory_cargar_pagina(file_tag, nro_pagina, buffer);
+        if (buffer) {
+            free(buffer->stream);
+            free(buffer);
+        }
         pagina = memory_buscar_pagina(file_tag, nro_pagina);
 
         if (!pagina || !pagina->presente) {
@@ -129,7 +133,6 @@ void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido)
             log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
             return;
         }
-        return;
     }
 
     void* ptr = memory_get_marco_ptr(pagina->marco);
@@ -195,9 +198,10 @@ static void escribir_pagina_modificada_a_storage(t_pagina* pagina) {
     send(socket_storage, &tam_tag, sizeof(uint32_t), MSG_NOSIGNAL);
     send(socket_storage, tag, strlen(tag) + 1, MSG_NOSIGNAL);
 
-    // Enviar número de página (= número de bloque)
-    uint32_t pagina_network = htonl(pagina->nro_pagina);
-    send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    // Enviar offset en bytes (nro_pagina * tam_pagina)
+    uint32_t offset = pagina->nro_pagina * memoria->tam_pagina;
+    uint32_t offset_network = htonl(offset);
+    send(socket_storage, &offset_network, sizeof(uint32_t), MSG_NOSIGNAL);
 
     // Enviar datos del marco
     void* ptr_marco = memory_get_marco_ptr(pagina->marco);
@@ -599,10 +603,11 @@ bool storage_escribir_pagina(const char* file_tag, uint32_t nro_pagina, void* da
         goto error;
     }
 
-    // 4) Enviar nro_pagina
-    uint32_t pagina_net = htonl(nro_pagina);
-    if (send(socket_storage, &pagina_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
-        log_error(logger, "Error enviando nro_pagina");
+    // 4) Enviar offset en bytes (nro_pagina * tam_pagina)
+    uint32_t offset = nro_pagina * memoria->tam_pagina;
+    uint32_t offset_net = htonl(offset);
+    if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando offset");
         goto error;
     }
 
