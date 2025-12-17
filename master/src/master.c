@@ -144,6 +144,60 @@ void logging_desalojo(int query_id, int worker_id, int pc_recuperado, const char
                 pc_recuperado);
 }
 
+// Modificar recibir_contexto_desalojo_estricto():
+int recibir_contexto_desalojo_estricto(t_worker* worker) {
+    log_info(logger, "Esperando contexto de desalojo del Worker %d...", worker->worker_id);
+    
+    // ✅ SEÑALIZAR QUE ESTAMOS ESPERANDO EL CONTEXTO
+    pthread_mutex_lock(&worker->mutex_desalojo);
+    worker->esperando_contexto_desalojo = true;
+    pthread_mutex_unlock(&worker->mutex_desalojo);
+    
+    // 1. Recibir código de operación
+    op_code cod_op;
+    ssize_t bytes = recv(worker->socket_worker, &cod_op, sizeof(op_code), MSG_WAITALL);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir código OP de desalojo");
+        
+        // ✅ LIMPIAR FLAG
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        worker->esperando_contexto_desalojo = false;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        return 0;
+    }
+    
+    // 2. Verificar código
+    if (cod_op != CONTEXTO_DESALOJO) {
+        log_error(logger, "Código OP incorrecto durante desalojo: %d (esperaba %d)", 
+                 cod_op, CONTEXTO_DESALOJO);
+        
+        // ✅ LIMPIAR FLAG
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        worker->esperando_contexto_desalojo = false;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        return 0;
+    }
+    
+    // 3. Recibir el PC
+    uint32_t pc_recuperado;
+    bytes = recv(worker->socket_worker, &pc_recuperado, sizeof(uint32_t), MSG_WAITALL);
+    
+    // ✅ LIMPIAR FLAG ANTES DE RETORNAR
+    pthread_mutex_lock(&worker->mutex_desalojo);
+    worker->esperando_contexto_desalojo = false;
+    pthread_mutex_unlock(&worker->mutex_desalojo);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir PC de desalojo");
+        return 0;
+    }
+    
+    log_info(logger, "✅ Contexto de desalojo recibido: PC=%u", pc_recuperado);
+    return pc_recuperado;
+}
 
 void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     log_warning(logger, "═══════════════════════════════════════════════");
@@ -214,8 +268,7 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     log_info(logger, "Señal de desalojo enviada a Worker %d", worker->worker_id);
     
     // 2. Recibir PC desde el Worker (BLOQUEANTE)
-    uint32_t pc_recuperado;
-    bytes = recv(worker->socket_worker, &pc_recuperado, sizeof(uint32_t), MSG_WAITALL);
+    uint32_t pc_recuperado = recibir_contexto_desalojo_estricto(worker);
     
     if (bytes <= 0) {
         log_error(logger, "Error al recibir PC de Worker %d: %s",
@@ -1159,13 +1212,15 @@ void eliminar_query(t_query* query) {
 t_worker* crear_worker(int socket_worker) {
     t_worker* worker = malloc(sizeof(t_worker));
     
-    worker->worker_id = contador_worker_id++;  // Valor por defecto
+    worker->worker_id = contador_worker_id++;
     worker->worker_id_str = NULL;
     worker->socket_worker = socket_worker;
     worker->ocupado = false;
     worker->conectado = true;
     worker->query_actual = -1;
     worker->estado_desalojo = false;
+    worker->esperando_contexto_desalojo = false;  // ← INICIALIZAR
+    pthread_mutex_init(&worker->mutex_desalojo, NULL);  // ← INICIALIZAR MUTEX
     
     return worker;
 }
@@ -1496,59 +1551,84 @@ void procesar_resultado_read(t_worker* worker) {
     // Recibir lista de elementos
     t_list* elementos = recibir_paquete(logger, worker->socket_worker);
     
-    if (elementos == NULL || list_size(elementos) < 4) {  // Son 4 elementos
-        log_error(logger, "Error al recibir elementos de RESULTADO_READ del Worker %d", worker->worker_id);
-        if (elementos) list_destroy_and_destroy_elements(elementos, free);
+    if (elementos == NULL) {
+        log_error(logger, "❌ Error al recibir paquete de RESULTADO_READ del Worker %d", 
+                 worker->worker_id);
         return;
     }
     
-    // Parsear elementos: [query_id, file_tag, size, datos]
-    uint32_t query_id_recibido;
-    void* elem0 = list_get(elementos, 0);
-    memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
-
-    logging_envio_lectura(query_id_recibido, worker->worker_id);
+    int num_elementos = list_size(elementos);
+    log_info(logger, "📦 Paquete recibido con %d elementos", num_elementos);
     
-    // COPIAR FILE_TAG ANTES DE DESTRUIR LA LISTA
-    char* file_tag_orig = (char*)list_get(elementos, 1);
-    char* file_tag = strdup(file_tag_orig);
-    
-    uint32_t size_datos;
-    void* elem2 = list_get(elementos, 2);
-    memcpy(&size_datos, elem2, sizeof(uint32_t));
-    
-    char* datos_leidos_orig = (char*)list_get(elementos, 3);
-    
-    // Validar datos recibidos
-    if (size_datos == 0 || datos_leidos_orig == NULL) {
-        log_error(logger, "Datos READ inválidos del Worker %d", worker->worker_id);
+    if (num_elementos < 4) {
+        log_error(logger, "❌ Paquete incompleto: esperados 4 elementos, recibidos %d", 
+                 num_elementos);
         list_destroy_and_destroy_elements(elementos, free);
         return;
     }
     
-    // COPIAR DATOS ANTES DE DESTRUIR LA LISTA
-    char* datos_copia = malloc(size_datos + 1);
-    if (datos_copia == NULL) {
-        log_error(logger, "Error al allocar memoria para datos READ");
+    // Parsear elementos con validación
+    uint32_t query_id_recibido;
+    void* elem0 = list_get(elementos, 0);
+    if (elem0 == NULL) {
+        log_error(logger, "❌ Elemento 0 (query_id) es NULL");
+        list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    memcpy(&query_id_recibido, elem0, sizeof(uint32_t));
+    log_info(logger, "   [0] Query ID: %u", query_id_recibido);
+    
+    char* file_tag_orig = (char*)list_get(elementos, 1);
+    if (file_tag_orig == NULL) {
+        log_error(logger, "❌ Elemento 1 (file_tag) es NULL");
+        list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    char* file_tag = strdup(file_tag_orig);
+    log_info(logger, "   [1] File Tag: '%s'", file_tag);
+    
+    uint32_t size_datos;
+    void* elem2 = list_get(elementos, 2);
+    if (elem2 == NULL) {
+        log_error(logger, "❌ Elemento 2 (size_datos) es NULL");
         free(file_tag);
         list_destroy_and_destroy_elements(elementos, free);
         return;
     }
+    memcpy(&size_datos, elem2, sizeof(uint32_t));
+    log_info(logger, "   [2] Size Datos: %u bytes", size_datos);
     
-    memcpy(datos_copia, datos_leidos_orig, size_datos);
+    char* datos_leidos_orig = (char*)list_get(elementos, 3);
+    if (datos_leidos_orig == NULL && size_datos > 0) {
+        log_error(logger, "❌ Elemento 3 (datos) es NULL pero size=%u", size_datos);
+        free(file_tag);
+        list_destroy_and_destroy_elements(elementos, free);
+        return;
+    }
+    log_info(logger, "   [3] Datos: %p (primeros bytes: %02x %02x %02x)", 
+             datos_leidos_orig,
+             size_datos > 0 ? (unsigned char)datos_leidos_orig[0] : 0,
+             size_datos > 1 ? (unsigned char)datos_leidos_orig[1] : 0,
+             size_datos > 2 ? (unsigned char)datos_leidos_orig[2] : 0);
+    
+    // Copiar datos
+    char* datos_copia = malloc(size_datos + 1);
+    if (size_datos > 0) {
+        memcpy(datos_copia, datos_leidos_orig, size_datos);
+    }
     datos_copia[size_datos] = '\0';
     
-    // AHORA SÍ PODEMOS DESTRUIR LA LISTA ORIGINAL
+    // Destruir lista ANTES de mostrar (para no tener referencias colgando)
     list_destroy_and_destroy_elements(elementos, free);
     
-
-    // MOSTRAR RESULTADO CON FILE_TAG
-    mostrar_resultado_read_consola(query_id_recibido, worker->worker_id, file_tag, size_datos, datos_copia);
+    // Logging y mostrar resultado
+    logging_envio_lectura(query_id_recibido, worker->worker_id);
+    mostrar_resultado_read_consola(query_id_recibido, worker->worker_id, 
+                                  file_tag, size_datos, datos_copia);
     
     log_info(logger, "✓ READ completado - Query %u | Worker %d | File: %s | Tamaño: %u bytes", 
              query_id_recibido, worker->worker_id, file_tag, size_datos);
     
-    // LIBERAR COPIAS
     free(datos_copia);
     free(file_tag);
 }
@@ -1717,6 +1797,7 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
     log_warning(logger, "════════════════════════════════════════════════════════");
 }
 
+
 void procesar_mensajes_worker(t_worker* worker) {
     bool seguir_procesando = true;
     
@@ -1726,15 +1807,12 @@ void procesar_mensajes_worker(t_worker* worker) {
         op_code cod_op;
         ssize_t bytes = recv(worker->socket_worker, &cod_op, sizeof(op_code), MSG_WAITALL);
         
-        // DETECTAR DESCONEXIÓN INMEDIATAMENTE
         if (bytes <= 0) {
             if (bytes == 0) {
                 log_warning(logger, "Worker %d cerró la conexión limpiamente", worker->worker_id);
             } else {
                 log_error(logger, "Worker %d: error en recv(): %s", worker->worker_id, strerror(errno));
             }
-            
-            // MANEJAR DESCONEXIÓN INMEDIATA
             manejar_desconexion_worker_inmediata(worker);
             break;
         }
@@ -1747,6 +1825,18 @@ void procesar_mensajes_worker(t_worker* worker) {
         
         log_info(logger, "Recibido cod_op: %d del Worker %d", cod_op, worker->worker_id);
         
+        // ✅ VERIFICAR SI OTRO THREAD ESTÁ ESPERANDO EL CONTEXTO DE DESALOJO
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        bool esperando = worker->esperando_contexto_desalojo;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        if (cod_op == CONTEXTO_DESALOJO && esperando) {
+            log_info(logger, "CONTEXTO_DESALOJO detectado - será manejado por thread de desalojo");
+            // NO CONSUMIR el cod_op, ya fue leído
+            // El thread de desalojo leerá el PC directamente
+            continue;  // ← Saltar al siguiente ciclo
+        }
+
         switch (cod_op) {
             case MENSAJE_LECTURA:
                 log_info(logger, "Procesando MENSAJE_LECTURA del Worker %d", worker->worker_id);
@@ -1771,6 +1861,15 @@ void procesar_mensajes_worker(t_worker* worker) {
             case END:
                 log_info(logger, "Procesando END del Worker %d", worker->worker_id);
                 procesar_end_worker(worker);
+                break;
+
+            case CONTEXTO_DESALOJO:
+                // Si llegamos aquí, nadie está esperando el contexto
+                log_warning(logger, "CONTEXTO_DESALOJO recibido sin estar esperando desalojo");
+                // Consumir el PC para no dejar basura en el socket
+                uint32_t pc_descartado;
+                recv(worker->socket_worker, &pc_descartado, sizeof(uint32_t), MSG_WAITALL);
+                log_warning(logger, "PC descartado: %u", pc_descartado);
                 break;
                 
             default:

@@ -14,15 +14,12 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag);
 static bool ejecutar_FLUSH(uint32_t id, char* file_tag);
 static bool ejecutar_DELETE(uint32_t id, char* file_tag);
 
-static t_query_instruccion instruccion_from_string(const char* str);
-extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
 extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 
-uint32_t current_pc = 0;
 
 // FUNCIONES AUXILIARES
 
-static t_query_instruccion instruccion_from_string(const char* str) {
+t_query_instruccion instruccion_from_string(const char* str) {
     if (strcmp(str, "CREATE") == 0) return QUERY_INST_CREATE;
     if (strcmp(str, "TRUNCATE") == 0) return QUERY_INST_TRUNCATE;
     if (strcmp(str, "WRITE") == 0) return QUERY_INST_WRITE;
@@ -108,10 +105,29 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
     log_info(logger, "PC enviado exitosamente al Storage: %u", pc);
 }
 
+
+static void enviar_pc_a_storage_interruptible(uint32_t pc, int socket) {
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->cancelar_envios || worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_info(logger, "⚠️ Envío de PC cancelado por desalojo");
+        return;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Llamar a la función original
+    enviar_pc_a_storage(pc, socket);
+}
+
+
 // FUNCIONES DE EJECUCION
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
-    log_info(logger, "## Query %u: Ejecutando instrucción: %s", id, line);
-    
+    // Chequeo adicional al inicio de cada instrucción
+    if (worker_state_debe_desalojar()) {
+        log_warning(logger, "Desalojo detectado al iniciar instrucción PC=%u", pc);
+        return false; // Detener ejecución
+    }
+
     if (!line || strlen(line) == 0) return true;
 
     char* copia = strdup(line);
@@ -121,31 +137,24 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
         return true;
     }
 
-    // LOG DETALLADO DE PARSING
-    log_info(logger, "## Query %u: Token principal: '%s'", id, token);
     t_query_instruccion inst = instruccion_from_string(token);
     
     char* arg1 = strtok(NULL, " ");
     char* arg2 = strtok(NULL, " ");
     char* arg3 = strtok(NULL, " ");
 
-    log_info(logger, "## Query %u: Args: '%s' '%s' '%s'", id, 
-             arg1 ? arg1 : "NULL", 
-             arg2 ? arg2 : "NULL", 
-             arg3 ? arg3 : "NULL");
-    
     bool resultado = true;
-    bool es_operacion_critica = false;
+    bool es_critica = false;
     
     switch (inst) {
         case QUERY_INST_CREATE:
             if (arg1) {
                 resultado = ejecutar_CREATE(id, arg1);
-                es_operacion_critica = true; // CREATE es crítico
+                es_critica = true;
             } else {
-                log_error(logger, "## Query %u: CREATE requiere parámetro file:tag", id);
+                log_error(logger, "CREATE requiere parámetro file:tag");
                 resultado = false;
-                es_operacion_critica = true;
+                es_critica = true;
             }
             break;
             
@@ -153,7 +162,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1 && arg2) {
                 resultado = ejecutar_TRUNCATE(id, arg1, arg2);
             } else {
-                log_error(logger, "## Query %u: TRUNCATE requiere parámetros file:tag y size", id);
+                log_error(logger, "TRUNCATE requiere 2 parámetros");
                 resultado = false;
             }
             break;
@@ -162,21 +171,19 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1 && arg2 && arg3) {
                 resultado = ejecutar_WRITE(id, arg1, arg2, arg3);
             } else {
-                log_error(logger, "## Query %u: WRITE requiere parámetros file:tag, dirección y contenido", id);
+                log_error(logger, "WRITE requiere 3 parámetros");
                 resultado = false;
             }
             break;
             
         case QUERY_INST_READ:
             if (arg1 && arg2 && arg3) {
-                log_info(logger, "## Query %u: EJECUTANDO READ %s %s %s", id, arg1, arg2, arg3);
                 resultado = ejecutar_READ(id, arg1, arg2, arg3);
-                // READ NO ES CRÍTICO - puede fallar sin detener query
-                es_operacion_critica = false;
+                es_critica = false; // READ no detiene la query
             } else {
-                log_error(logger, "## Query %u: READ requiere 3 parámetros", id);
+                log_error(logger, "READ requiere 3 parámetros");
                 resultado = false;
-                es_operacion_critica = false; // No crítico
+                es_critica = false;
             }
             break;
             
@@ -184,7 +191,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1 && arg2) {
                 resultado = ejecutar_TAG(id, arg1, arg2);
             } else {
-                log_error(logger, "## Query %u: TAG requiere parámetros origen y destino", id);
+                log_error(logger, "TAG requiere 2 parámetros");
                 resultado = false;
             }
             break;
@@ -193,7 +200,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1) {
                 resultado = ejecutar_COMMIT(id, arg1);
             } else {
-                log_error(logger, "## Query %u: COMMIT requiere parámetro file:tag", id);
+                log_error(logger, "COMMIT requiere parámetro");
                 resultado = false;
             }
             break;
@@ -202,7 +209,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1) {
                 resultado = ejecutar_FLUSH(id, arg1);
             } else {
-                log_error(logger, "## Query %u: FLUSH requiere parámetro file:tag", id);
+                log_error(logger, "FLUSH requiere parámetro");
                 resultado = false;
             }
             break;
@@ -211,34 +218,32 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             if (arg1) {
                 resultado = ejecutar_DELETE(id, arg1);
             } else {
-                log_error(logger, "## Query %u: DELETE requiere parámetro file:tag", id);
+                log_error(logger, "DELETE requiere parámetro");
                 resultado = false;
             }
             break;
             
         case QUERY_INST_END:
             ejecutar_END(id);
-            // END siempre es exitoso, no afecta el resultado de la query
             resultado = true;
             break;
             
         default:
-            log_error(logger, "## Query %u: Instrucción desconocida: %s", id, line);
+            log_error(logger, "Instrucción desconocida: %s", line);
             resultado = false;
             break;
     }
 
     free(copia);
-    
-    // SOLO DETENER QUERY SI ES UNA OPERACIÓN CRÍTICA QUE FALLÓ
-    if (!resultado && es_operacion_critica) {
-        log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", id);
+
+    // Solo detener si es operación crítica que falló
+    if (!resultado && es_critica) {
+        log_error(logger, "Error crítico en PC=%u - Abortando query", pc);
         return false;
     }
-    
-    // SI ES ERROR NO CRÍTICO, CONTINUAR
+
     if (!resultado) {
-        log_warning(logger, "## Query %u: Operación no ejecutada, continuando con siguiente instrucción", id);
+        log_warning(logger, "Operación no ejecutada en PC=%u, continuando", pc);
     }
 
     return true;
@@ -251,25 +256,72 @@ void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socke
     eliminar_paquete(paquete);
 }
 
+bool puede_enviar_a_master(void) {
+    pthread_mutex_lock(&worker_state->mutex);
+    
+    // NO enviar si:
+    // 1. Hay desalojo en progreso
+    // 2. Master está esperando contexto (no resultados)
+    bool puede = !(worker_state->desalojo_en_progreso || 
+                   worker_state->master_esperando_contexto ||
+                   worker_state->cancelar_envios);
+    
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    return puede;
+}
+
 // Función auxiliar para enviar resultado READ al Master
-void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, const char* datos, uint32_t size) {
+void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, 
+                                   const char* datos, uint32_t size) {
     log_info(logger, "Enviando resultado READ al Master - Query %u | File: %s | Tamaño: %u bytes", 
              query_id, file_tag, size);
+
+    // ✅ VERIFICAR ANTES DE ENVIAR
+    if (!puede_enviar_a_master()) {
+        log_warning(logger, "Envío READ cancelado - Query %u", query_id);
+        return;
+    }
+
+    // ✅ VERIFICAR SI SE DEBEN CANCELAR ENVÍOS
+    pthread_mutex_lock(&worker_state->mutex);
+    bool cancelar = worker_state->cancelar_envios || worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (cancelar) {
+        log_warning(logger, "🚫 Envío de resultado READ cancelado (desalojo en progreso) - Query %u", 
+                   query_id);
+        return;
+    }
 
     if (socket_master == -1) {
         log_error(logger, "No hay conexión con el Master");
         return;
     }
 
-    // PERMITIR DATOS NULL O SIZE 0 (para errores no críticos)
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ✅ FIX: NORMALIZAR DATOS VACÍOS
+    // ═══════════════════════════════════════════════════════════════════════════
+    
+    const char* datos_a_enviar;
+    uint32_t size_a_enviar;
+    char buffer_vacio[1] = {'\0'};
+    
     if (datos == NULL || size == 0) {
-        log_warning(logger, "Enviando resultado READ vacío para Query %u (error no crítico)", query_id);
-        // Enviar resultado vacío en lugar de no enviar nada
-        datos = "";
-        size = 0;
+        log_warning(logger, "Enviando resultado READ vacío para Query %u (error no crítico)", 
+                   query_id);
+        // ⚠️ IMPORTANTE: Enviar al menos 1 byte (\0) para que recibir_paquete() no falle
+        datos_a_enviar = buffer_vacio;
+        size_a_enviar = 1;  // ← Enviar 1 byte en lugar de 0
+    } else {
+        datos_a_enviar = datos;
+        size_a_enviar = size;
     }
     
-    // Crear paquete con RESULTADO_READ
+    // ═══════════════════════════════════════════════════════════════════════════
+    // CONSTRUIR PAQUETE
+    // ═══════════════════════════════════════════════════════════════════════════
+    
     t_paquete* paquete = crear_paquete(RESULTADO_READ, logger);
     
     if (paquete == NULL) {
@@ -277,24 +329,39 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
         return;
     }
     
-    // Agregar query_id (4 bytes)
+    // 1. Query ID (4 bytes)
     agregar_a_paquete(paquete, &query_id, sizeof(uint32_t));
+    log_debug(logger, "   [1] Query ID: %u (%zu bytes)", query_id, sizeof(uint32_t));
     
-    // AGREGAR FILE_TAG (asegurarse que no sea NULL)
+    // 2. File Tag (variable)
     const char* safe_file_tag = file_tag ? file_tag : "unknown:BASE";
-    agregar_a_paquete(paquete, (void*)safe_file_tag, strlen(safe_file_tag) + 1);
+    uint32_t tam_file_tag = strlen(safe_file_tag) + 1;
+    agregar_a_paquete(paquete, (void*)safe_file_tag, tam_file_tag);
+    log_debug(logger, "   [2] File Tag: '%s' (%u bytes)", safe_file_tag, tam_file_tag);
     
-    // Agregar tamaño (4 bytes)
+    // 3. Tamaño REAL de datos (4 bytes)
+    // ⚠️ Enviar el tamaño original (puede ser 0) para que Master lo interprete correctamente
     agregar_a_paquete(paquete, &size, sizeof(uint32_t));
+    log_debug(logger, "   [3] Size: %u bytes (%zu bytes)", size, sizeof(uint32_t));
     
-    // Agregar datos (size bytes)
-    agregar_a_paquete(paquete, (void*)datos, size);
+    // 4. Datos (mínimo 1 byte)
+    agregar_a_paquete(paquete, (void*)datos_a_enviar, size_a_enviar);
+    log_debug(logger, "   [4] Datos: %u bytes (enviados: %u)", size, size_a_enviar);
     
-    // Enviar paquete al Master
+    // ═══════════════════════════════════════════════════════════════════════════
+    // ENVIAR PAQUETE
+    // ═══════════════════════════════════════════════════════════════════════════
+    
+    log_info(logger, "📤 Enviando paquete RESULTADO_READ:");
+    log_info(logger, "   - Query: %u", query_id);
+    log_info(logger, "   - File: %s", safe_file_tag);
+    log_info(logger, "   - Size original: %u bytes", size);
+    log_info(logger, "   - Size enviado: %u bytes", size_a_enviar);
+    log_info(logger, "   - Tamaño total paquete: %u bytes", paquete->buffer->size);
+    
     enviar_paquete(paquete, socket_master);
     
-    log_info(logger, "Resultado READ enviado al Master - Query %u | File: %s | Tamaño: %u bytes", 
-             query_id, safe_file_tag, size);
+    log_info(logger, "✅ Resultado READ enviado al Master - Query %u", query_id);
     
     eliminar_paquete(paquete);
 }
@@ -312,7 +379,7 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "CREATE parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC ANTES DE LA OPERACIÓN
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     // Enviar código de operación
     int cod_op = htonl(OP_CREATE);
@@ -332,7 +399,7 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     enviar_string_storage(tag, socket_storage);
 
     // Esperar respuesta
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     // VERIFICACIÓN ESTRICTA
     if (resultado) {
@@ -358,7 +425,7 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     
     log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
 
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     if (socket_storage < 0) {
         log_error(logger, "Socket de storage inválido");
@@ -383,7 +450,7 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
         return false;  // Retornar false en lugar de return sin valor
     }
     
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     if (resultado) {
         log_info(logger, "TRUNCATE %s:%s exitoso", filename, tag);
@@ -411,7 +478,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     parse_file_tag(file_tag, &filename, &tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     // Enviar código de operación WRITE
     int cod_op_write = htonl(OP_WRITE);
@@ -451,7 +518,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     }
 
     // Esperar respuesta
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
 
     if (!resultado) {
         // DIFERENCIAR TIPOS DE ERROR
@@ -470,9 +537,28 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     return true;
 }
 
+bool ejecutar_READ_interruptible(uint32_t id, char* file_tag, char* direccion_str, char* size_str, uint32_t pc) {
+    // Verificar desalojo antes de comenzar
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true; // No es crítico, permitir continuar
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Resto del código normal...
+    return ejecutar_READ(id, file_tag, direccion_str, size_str);
+}
+
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
     uint32_t direccion = (uint32_t)atoi(direccion_str);
     uint32_t size_solicitado = (uint32_t)atoi(size_str);
+
+    // ✅ CHEQUEO AL INICIO
+    if (worker_state_debe_desalojar()) {
+        log_warning(logger, "Desalojo detectado al iniciar READ");
+        return true; // No es crítico, permitir continuar
+    }
 
     log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
              id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
@@ -483,7 +569,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         return false; // Error crítico
     }
 
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
     usleep(50000);
 
     // CALCULAR BLOQUES CON BLOCK_SIZE=16
@@ -514,6 +600,19 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     for (uint32_t bloque_actual = bloque_inicial; 
          bloque_actual <= bloque_final && bytes_restantes > 0; 
          bloque_actual++) {
+
+        // ✅✅✅ CHEQUEO ANTES DE CADA BLOQUE (CRÍTICO)
+        if (worker_state_debe_desalojar()) {
+            log_warning(logger, "⚠️ DESALOJO DETECTADO durante READ - Query %u (bloque %u/%u)", 
+                       id, bloque_actual - bloque_inicial + 1, 
+                       bloque_final - bloque_inicial + 1);
+            
+            // Enviar resultado parcial o vacío
+            enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+            
+            free(buffer_completo);
+            return true; // ← SALIR INMEDIATAMENTE
+        }
         
         uint32_t offset_en_bloque = (bloque_actual == bloque_inicial) ? offset_inicial : 0;
         uint32_t bytes_posibles_en_bloque = WORKER_BLOCK_SIZE - offset_en_bloque;
@@ -556,6 +655,14 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
             break;
         }
 
+        // ✅ CHEQUEO ANTES DE RECV BLOQUEANTE
+        if (worker_state_debe_desalojar()) {
+            log_warning(logger, "⚠️ Desalojo detectado antes de recibir bloque %u", bloque_actual);
+            enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+            free(buffer_completo);
+            return true;
+        }
+
         log_info(logger, "Solicitado bloque %u para %s", bloque_actual, file_tag);
 
         // Recibir bloque del Storage
@@ -570,6 +677,16 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         }
 
         log_info(logger, "Bloque %u recibido - %u bytes", bloque_actual, bloque_buffer->size);
+
+        // ✅ CHEQUEO DESPUÉS DE RECV
+        if (worker_state_debe_desalojar()) {
+            log_warning(logger, "⚠️ Desalojo detectado después de recibir bloque %u", bloque_actual);
+            free(bloque_buffer->stream);
+            free(bloque_buffer);
+            enviar_resultado_read_a_master(id, file_tag, buffer_completo, total_bytes_leidos);
+            free(buffer_completo);
+            return true;
+        }
 
         // VERIFICAR SI EL STORAGE ENVIÓ UN ERROR
         if (bloque_buffer->size == 0 || bloque_buffer->stream == NULL) {
@@ -619,6 +736,24 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         free(bloque_buffer);
     }
 
+    // ✅ CHEQUEO FINAL ANTES DE ENVIAR RESULTADO
+    if (worker_state_debe_desalojar()) {
+        log_warning(logger, "⚠️ Desalojo detectado al finalizar READ");
+        free(buffer_completo);
+        return true; // Salir sin enviar resultado
+    }
+
+    // ✅ CHEQUEO CRÍTICO: ANTES de enviar resultado
+    pthread_mutex_lock(&worker_state->mutex);
+    bool cancelar_envio = worker_state->cancelar_envios || worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (cancelar_envio) {
+        log_warning(logger, "⚠️ READ cancelado por desalojo - Query %u", id);
+        if (buffer_completo) free(buffer_completo);
+        return true; // No es error crítico
+    }
+
     // MANEJAR RESULTADO DE LA LECTURA
     if (lectura_exitosa && total_bytes_leidos > 0) {
         if (total_bytes_leidos < size_solicitado) {
@@ -648,6 +783,12 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     }
     
     free(buffer_completo);
+
+    // CHEQUEO ADICIONAL durante operaciones largas
+    if (worker_state_debe_desalojar()) {
+        log_warning(logger, "Desalojo detectado durante READ");
+        return true; // Permitir finalización segura
+    }
     
     // SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
     // Incluso si READ falló, continuamos con las siguientes instrucciones
@@ -665,7 +806,7 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "FLUSH parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     // Enviar código de operación
     int cod_op = htonl(OP_FLUSH);
@@ -682,7 +823,7 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     // Esperar un momento para que el Storage procese
     usleep(100000); // 100ms
     
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     if (resultado) {
         log_info(logger, "FLUSH %s:%s exitoso", filename, tag);
@@ -706,7 +847,7 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "COMMIT parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     // Enviar código de operación
     int cod_op = htonl(OP_COMMIT);
@@ -723,7 +864,7 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     // Esperar un momento para que el Storage procese
     usleep(100000); // 100ms
     
-    bool resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     if (resultado) {
         log_info(logger, "COMMIT %s:%s exitoso", filename, tag);
@@ -787,7 +928,7 @@ static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     
     log_info(logger, "TAG parseado: %s -> %s", origen_completo, destino_completo);
 
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     int cod_op = htonl(OP_TAG);
     if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
@@ -813,7 +954,7 @@ static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
         goto cleanup;
     }
 
-    resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     if (resultado) {
         log_info(logger, "TAG %s -> %s exitoso", origen_completo, destino_completo);
@@ -846,7 +987,7 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     
     log_info(logger, "DELETE parseado: filename='%s', tag='%s'", filename, tag);
 
-    enviar_pc_a_storage(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
 
     int cod_op = htonl(OP_DELETE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
@@ -855,7 +996,7 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     
     enviar_string_storage(file_tag, socket_storage);
 
-    resultado = recibir_respuesta_storage_simple(logger, socket_storage);
+    resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
     if (resultado) {
         log_info(logger, "DELETE %s:%s exitoso", filename, tag);
@@ -872,49 +1013,46 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     return resultado;
 }
 
-// En queryHelper.c - Simplificar ejecutar_END
 
 bool ejecutar_END(uint32_t id) {
-    log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
+    log_info(logger, "## Query %u: END - Finalización normal", id);
 
-    // ENVIAR PC FINAL AL STORAGE ANTES DE FINALIZAR
-    if (socket_storage >= 0) {
-        log_info(logger, "Enviando PC final al Storage: %u", current_pc);
-        enviar_pc_a_storage(current_pc, socket_storage);
+    // ✅ VERIFICAR ANTES DE ENVIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    bool puede_enviar = !worker_state->desalojo_en_progreso && 
+                       !worker_state->master_esperando_contexto &&
+                       !worker_state->cancelar_envios;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (!puede_enviar) {
+        log_warning(logger, "END no enviado - Query %u desalojada", id);
+        return true;
     }
 
-    // 1. Enviar END al Master (201)
+    // Enviar END al Master
     op_code cod_op = END;
-    ssize_t bytes_sent = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+    ssize_t bytes = send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
     
-    if (bytes_sent <= 0) {
-        log_error(logger, "❌ Error al enviar END al Master para query %u", id);
+    if (bytes <= 0) {
+        log_error(logger, "Error al enviar END al Master");
         return false;
     }
     
-    log_info(logger, "END (201) enviado al Master para query %u (PC: %u)", id, current_pc);
+    log_info(logger, "END enviado al Master para Query %u (PC: %u)", 
+             id, worker_state_get_pc());
 
-    // 2. Informar al Storage con OP_END (209) si está conectado
+    // Informar al Storage
     if (socket_storage != -1) {
         int cod_op_storage = htonl(OP_END);
-        bytes_sent = send(socket_storage, &cod_op_storage, sizeof(int), MSG_NOSIGNAL);
+        send(socket_storage, &cod_op_storage, sizeof(int), MSG_NOSIGNAL);
         
-        if (bytes_sent <= 0) {
-            log_warning(logger, "Error al enviar OP_END al Storage");
-        } else {
-            // Enviar ID del worker al Storage
-            uint32_t tam_id = strlen(WORKER_ID) + 1;
-            uint32_t tam_id_network = htonl(tam_id);
-            send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
-            send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
-            
-            log_info(logger, "OP_END (209) enviado al Storage para worker %s", WORKER_ID);
-        }
+        uint32_t tam_id = strlen(WORKER_ID) + 1;
+        uint32_t tam_id_network = htonl(tam_id);
+        send(socket_storage, &tam_id_network, sizeof(uint32_t), MSG_NOSIGNAL);
+        send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
     }
 
-    log_info(logger, "Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
-    
-    // NO RESETEAR current_pc aquí - se hace en ejecutar_query
-    
+    log_info(logger, "Query %u finalizada correctamente", id);
     return true;
 }
+

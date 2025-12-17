@@ -25,7 +25,9 @@ typedef enum {
 
 // Declaraciones de funciones
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc);
+t_query_instruccion instruccion_from_string(const char* str);
 void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socket);
 bool ejecutar_END(uint32_t id);
+bool recibir_respuesta_storage_simple_interruptible(t_log* logger, int socket);
 
 #endif

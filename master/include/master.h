@@ -37,12 +37,21 @@ typedef struct {
 
 typedef struct {
     int worker_id;
-    char* worker_id_str; // ID como string (opcional)
+    char* worker_id_str;
     int socket_worker;
     bool ocupado;
     bool conectado;
     int query_actual;
     bool estado_desalojo;
+    
+    // ✅ NUEVO: Sincronización para desalojo
+    pthread_mutex_t mutex_desalojo;
+    pthread_cond_t cond_desalojo;
+    bool contexto_pendiente;
+    uint32_t pc_recuperado;
+    bool esperando_contexto;
+
+    bool esperando_contexto_desalojo;
 } t_worker;
 
 typedef struct {

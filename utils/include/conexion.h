@@ -199,6 +199,7 @@ typedef enum
     DESALOJAR_QUERY = 305,
     EJECUTAR_QUERY = 306,
     ERROR_EJECUCION = 307,
+    CONTEXTO_DESALOJO = 308,
     
     //Identificadores de módulos
     MENSAJE = 10,
