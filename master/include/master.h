@@ -46,11 +46,12 @@ typedef struct {
     
     // ✅ NUEVO: Sincronización para desalojo
     pthread_mutex_t mutex_desalojo;
+    pthread_mutex_t mutex_socket;
     pthread_cond_t cond_desalojo;
     bool contexto_pendiente;
     uint32_t pc_recuperado;
     bool esperando_contexto;
-
+    bool pausar_lectura_socket;
     bool esperando_contexto_desalojo;
 } t_worker;
 

@@ -292,45 +292,24 @@ void* thread_escuchar_master(void* arg) {
                 
                 log_info(logger, "📌 Query: %u | PC: %u", query_id, pc_actual);
                 
-                // Activar desalojo
+                // ✅ SOLUCIÓN: NO ESPERAR - Enviar PC inmediatamente
                 worker_state->debe_desalojar = true;
                 worker_state->cancelar_envios = true;
-                worker_state->desalojo_en_progreso = true;
-                worker_state->pc_a_enviar = pc_actual;
                 
-                log_info(logger, "⏳ Esperando detención...");
-                
-                // ✅ ESPERAR EN cond_desalojo (la correcta)
-                while (worker_state->ejecutando_query) {
-                    // Señalar que estamos esperando
-                    pthread_cond_signal(&worker_state->cond_ejecucion);
-                    
-                    // ✅ Esperar en cond_desalojo - el thread de ejecución señalizará aquí
-                    pthread_cond_wait(&worker_state->cond_desalojo, &worker_state->mutex);
-                    
-                    log_debug(logger, "   Despertado de cond_desalojo - ejecutando_query=%d",
-                             worker_state->ejecutando_query);
-                }
-                
-                uint32_t pc_final = worker_state->pc_a_enviar;
-                bool finalizo = worker_state->query_finalizada_naturalmente;
-                
-                // Resetear estado
-                worker_state->debe_desalojar = false;
-                worker_state->cancelar_envios = false;
-                worker_state->desalojo_en_progreso = false;
+                // Tomar snapshot del PC actual
+                uint32_t pc_snapshot = worker_state->current_pc;
                 
                 pthread_mutex_unlock(&worker_state->mutex);
                 
-                // ✅ ENVIAR CONTEXTO UNA SOLA VEZ
-                if (finalizo) {
-                    log_warning(logger, "Query finalizó naturalmente - END ya enviado");
-                } else {
-                    log_info(logger, "📤 Enviando CONTEXTO - PC=%u", pc_final);
-                    enviar_contexto_desalojo_a_master(pc_final);
-                }
+                // ✅ ENVIAR INMEDIATAMENTE SIN ESPERAR
+                log_info(logger, "📤 Enviando CONTEXTO inmediato - PC=%u", pc_snapshot);
+                enviar_contexto_desalojo_a_master(pc_snapshot);
                 
                 log_warning(logger, "═══════════════════════════════════════════════");
+                log_info(logger, "✅ Worker listo para recibir nueva query");
+                
+                // El thread de ejecución se detendrá cuando detecte la señal
+                // No necesitamos esperar aquí
                 break;
             }
             

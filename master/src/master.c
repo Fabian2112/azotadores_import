@@ -148,10 +148,8 @@ void logging_desalojo(int query_id, int worker_id, int pc_recuperado, const char
 int recibir_contexto_desalojo_estricto(t_worker* worker) {
     log_info(logger, "Esperando contexto de desalojo del Worker %d...", worker->worker_id);
     
-    // ✅ SEÑALIZAR QUE ESTAMOS ESPERANDO EL CONTEXTO
-    pthread_mutex_lock(&worker->mutex_desalojo);
-    worker->esperando_contexto_desalojo = true;
-    pthread_mutex_unlock(&worker->mutex_desalojo);
+    // ⚠️ NO MARCAR AQUÍ - ya está marcado en desalojar_query_de_worker()
+    // El flag esperando_contexto_desalojo ya está en true
     
     // 1. Recibir código de operación
     op_code cod_op;
@@ -160,7 +158,7 @@ int recibir_contexto_desalojo_estricto(t_worker* worker) {
     if (bytes <= 0) {
         log_error(logger, "Error al recibir código OP de desalojo");
         
-        // ✅ LIMPIAR FLAG
+        // Limpiar flag
         pthread_mutex_lock(&worker->mutex_desalojo);
         worker->esperando_contexto_desalojo = false;
         pthread_mutex_unlock(&worker->mutex_desalojo);
@@ -173,7 +171,6 @@ int recibir_contexto_desalojo_estricto(t_worker* worker) {
         log_error(logger, "Código OP incorrecto durante desalojo: %d (esperaba %d)", 
                  cod_op, CONTEXTO_DESALOJO);
         
-        // ✅ LIMPIAR FLAG
         pthread_mutex_lock(&worker->mutex_desalojo);
         worker->esperando_contexto_desalojo = false;
         pthread_mutex_unlock(&worker->mutex_desalojo);
@@ -204,11 +201,13 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     log_warning(logger, "🚨 INICIANDO DESALOJO - Worker %d", worker->worker_id);
     log_warning(logger, "═══════════════════════════════════════════════");
     
-    // ✅ ORDEN CORRECTO: QUERIES -> WORKERS
+    // ═══════════════════════════════════════════════════════════════
+    // FASE 1: VALIDACIÓN ATÓMICA
+    // ═══════════════════════════════════════════════════════════════
+    
     pthread_mutex_lock(&mutex_queries);
     pthread_mutex_lock(&mutex_workers);
     
-    // Verificar que el worker esté realmente ejecutando una query
     if (!worker->ocupado || worker->query_actual == -1) {
         log_warning(logger, "Worker %d ya está libre, abortando desalojo", worker->worker_id);
         pthread_mutex_unlock(&mutex_workers);
@@ -216,7 +215,6 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
         return;
     }
     
-    // Verificar que no esté ya en proceso de desalojo
     if (worker->estado_desalojo) {
         log_warning(logger, "Worker %d ya está siendo desalojado", worker->worker_id);
         pthread_mutex_unlock(&mutex_workers);
@@ -226,7 +224,6 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     
     int query_id_desalojada = worker->query_actual;
     
-    // Buscar query ANTES de liberar locks
     t_query* query = buscar_query_por_id_unsafe(query_id_desalojada);
     
     if (query == NULL) {
@@ -236,29 +233,45 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
         return;
     }
     
-    // Marcar worker como "en desalojo" para que no se le asigne otra query
     worker->estado_desalojo = true;
     
     log_info(logger, "Desalojando Query %d de Worker %d - Motivo: %s",
              query_id_desalojada, worker->worker_id, motivo_log);
     
-    // ✅ LIBERAR LOCKS ANTES DE OPERACIONES BLOQUEANTES
+    // ✅ CRÍTICO: PAUSAR THREAD DE ATENCIÓN ANTES DE ENVIAR
+    pthread_mutex_lock(&worker->mutex_desalojo);
+    worker->pausar_lectura_socket = true;  // ← Pausar thread de atención
+    worker->esperando_contexto_desalojo = true;  // ← Marcar esperando
+    pthread_mutex_unlock(&worker->mutex_desalojo);
+    
+    log_info(logger, "🔒 Socket bloqueado para lectura exclusiva - Worker %d", worker->worker_id);
+    
     pthread_mutex_unlock(&mutex_workers);
     pthread_mutex_unlock(&mutex_queries);
     
-    // ════════════════════════════════════════════════════════════
-    // SECCIÓN BLOQUEANTE (SIN LOCKS)
-    // ════════════════════════════════════════════════════════════
+    // ═══════════════════════════════════════════════════════════════
+    // FASE 2: COMUNICACIÓN (LECTURA EXCLUSIVA DEL SOCKET)
+    // ═══════════════════════════════════════════════════════════════
     
-    // 1. Enviar señal de desalojo (BLOQUEANTE)
+    // Adquirir lock de socket para lectura exclusiva
+    pthread_mutex_lock(&worker->mutex_socket);
+    
+    // 1. Enviar señal de desalojo
     op_code cod_op = DESALOJAR_QUERY;
-    ssize_t bytes = send(worker->socket_worker, &cod_op, sizeof(op_code), 0);
+    ssize_t bytes = send(worker->socket_worker, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
     
     if (bytes <= 0) {
         log_error(logger, "Error al enviar DESALOJAR_QUERY a Worker %d: %s",
                  worker->worker_id, strerror(errno));
         
+        pthread_mutex_unlock(&worker->mutex_socket);
+        
         // Restaurar estado
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        worker->pausar_lectura_socket = false;
+        worker->esperando_contexto_desalojo = false;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
         pthread_mutex_lock(&mutex_workers);
         worker->estado_desalojo = false;
         pthread_mutex_unlock(&mutex_workers);
@@ -267,26 +280,71 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     
     log_info(logger, "Señal de desalojo enviada a Worker %d", worker->worker_id);
     
-    // 2. Recibir PC desde el Worker (BLOQUEANTE)
-    uint32_t pc_recuperado = recibir_contexto_desalojo_estricto(worker);
+    // 2. Recibir contexto CON LECTURA EXCLUSIVA
+    log_info(logger, "Esperando contexto de desalojo del Worker %d...", worker->worker_id);
+    
+    // Recibir código de operación
+    op_code cod_op_recv;
+    bytes = recv(worker->socket_worker, &cod_op_recv, sizeof(op_code), MSG_WAITALL);
     
     if (bytes <= 0) {
-        log_error(logger, "Error al recibir PC de Worker %d: %s",
-                 worker->worker_id, strerror(errno));
-        pc_recuperado = 0; // PC por defecto si falla
-    } else {
-        log_info(logger, "PC recuperado para Query %d: %u", query_id_desalojada, pc_recuperado);
+        log_error(logger, "Error al recibir código OP de desalojo");
+        pthread_mutex_unlock(&worker->mutex_socket);
+        
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        worker->pausar_lectura_socket = false;
+        worker->esperando_contexto_desalojo = false;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        pthread_mutex_lock(&mutex_workers);
+        worker->estado_desalojo = false;
+        pthread_mutex_unlock(&mutex_workers);
+        return;
     }
     
-    // ════════════════════════════════════════════════════════════
-    // FIN SECCIÓN BLOQUEANTE
-    // ════════════════════════════════════════════════════════════
+    if (cod_op_recv != CONTEXTO_DESALOJO) {
+        log_error(logger, "Código OP incorrecto: %d (esperaba %d)", 
+                 cod_op_recv, CONTEXTO_DESALOJO);
+        pthread_mutex_unlock(&worker->mutex_socket);
+        
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        worker->pausar_lectura_socket = false;
+        worker->esperando_contexto_desalojo = false;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        pthread_mutex_lock(&mutex_workers);
+        worker->estado_desalojo = false;
+        pthread_mutex_unlock(&mutex_workers);
+        return;
+    }
     
-    // ✅ RETOMAR LOCKS EN ORDEN CORRECTO
+    // Recibir el PC
+    uint32_t pc_recuperado;
+    bytes = recv(worker->socket_worker, &pc_recuperado, sizeof(uint32_t), MSG_WAITALL);
+    
+    // ✅ LIBERAR LOCK DE SOCKET
+    pthread_mutex_unlock(&worker->mutex_socket);
+    
+    // ✅ REACTIVAR THREAD DE ATENCIÓN
+    pthread_mutex_lock(&worker->mutex_desalojo);
+    worker->pausar_lectura_socket = false;
+    worker->esperando_contexto_desalojo = false;
+    pthread_mutex_unlock(&worker->mutex_desalojo);
+    
+    if (bytes <= 0) {
+        log_error(logger, "Error al recibir PC de desalojo");
+        pc_recuperado = 0;
+    } else {
+        log_info(logger, "✅ Contexto de desalojo recibido: PC=%u", pc_recuperado);
+    }
+    
+    // ═══════════════════════════════════════════════════════════════
+    // FASE 3: ACTUALIZACIÓN DE ESTADO
+    // ═══════════════════════════════════════════════════════════════
+    
     pthread_mutex_lock(&mutex_queries);
     pthread_mutex_lock(&mutex_workers);
     
-    // Verificar que la query y worker siguen existiendo
     query = buscar_query_por_id_unsafe(query_id_desalojada);
     
     if (query == NULL) {
@@ -299,18 +357,15 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
         return;
     }
     
-    // Actualizar estado del worker
     worker->ocupado = false;
     worker->query_actual = -1;
     worker->estado_desalojo = false;
     
-    // Actualizar estado de la query
     query->pc = pc_recuperado;
     query->estado = QUERY_READY;
     query->worker_asignado = -1;
     query->ciclos_en_ready = 0;
     
-    // Asegurar que la query esté en lista_queries_ready (sin duplicados)
     bool ya_en_ready = false;
     for (int i = 0; i < list_size(lista_queries_ready); i++) {
         t_query* q = list_get(lista_queries_ready, i);
@@ -323,8 +378,6 @@ void desalojar_query_de_worker(t_worker* worker, const char* motivo_log) {
     if (!ya_en_ready) {
         list_add(lista_queries_ready, query);
         log_info(logger, "Query %d agregada a READY", query->query_id);
-    } else {
-        log_warning(logger, "Query %d ya estaba en READY", query->query_id);
     }
     
     logging_desalojo(query_id_desalojada, worker->worker_id, pc_recuperado, motivo_log);
@@ -1219,8 +1272,11 @@ t_worker* crear_worker(int socket_worker) {
     worker->conectado = true;
     worker->query_actual = -1;
     worker->estado_desalojo = false;
-    worker->esperando_contexto_desalojo = false;  // ← INICIALIZAR
-    pthread_mutex_init(&worker->mutex_desalojo, NULL);  // ← INICIALIZAR MUTEX
+    worker->esperando_contexto_desalojo = false;
+    worker->pausar_lectura_socket = false;  // ← INICIALIZAR
+    
+    pthread_mutex_init(&worker->mutex_desalojo, NULL);
+    pthread_mutex_init(&worker->mutex_socket, NULL);  // ← INICIALIZAR
     
     return worker;
 }
@@ -1797,15 +1853,43 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
     log_warning(logger, "════════════════════════════════════════════════════════");
 }
 
-
 void procesar_mensajes_worker(t_worker* worker) {
     bool seguir_procesando = true;
     
     log_info(logger, "Iniciando procesamiento de mensajes del Worker %d", worker->worker_id);
     
     while (seguir_procesando && worker->conectado) {
+        
+        // ✅ VERIFICAR SI DEBEMOS PAUSAR LECTURA
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        bool pausado = worker->pausar_lectura_socket;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        if (pausado) {
+            // Thread de desalojo está usando el socket - esperar
+            usleep(1000); // 1ms
+            continue;
+        }
+        
+        // ✅ ADQUIRIR LOCK DE SOCKET PARA LEER
+        pthread_mutex_lock(&worker->mutex_socket);
+        
+        // Verificar nuevamente por si cambió mientras esperábamos el lock
+        pthread_mutex_lock(&worker->mutex_desalojo);
+        pausado = worker->pausar_lectura_socket;
+        pthread_mutex_unlock(&worker->mutex_desalojo);
+        
+        if (pausado) {
+            pthread_mutex_unlock(&worker->mutex_socket);
+            usleep(1000);
+            continue;
+        }
+        
+        // Leer código de operación
         op_code cod_op;
         ssize_t bytes = recv(worker->socket_worker, &cod_op, sizeof(op_code), MSG_WAITALL);
+        
+        pthread_mutex_unlock(&worker->mutex_socket);
         
         if (bytes <= 0) {
             if (bytes == 0) {
@@ -1825,48 +1909,35 @@ void procesar_mensajes_worker(t_worker* worker) {
         
         log_info(logger, "Recibido cod_op: %d del Worker %d", cod_op, worker->worker_id);
         
-        // ✅ VERIFICAR SI OTRO THREAD ESTÁ ESPERANDO EL CONTEXTO DE DESALOJO
-        pthread_mutex_lock(&worker->mutex_desalojo);
-        bool esperando = worker->esperando_contexto_desalojo;
-        pthread_mutex_unlock(&worker->mutex_desalojo);
-        
-        if (cod_op == CONTEXTO_DESALOJO && esperando) {
-            log_info(logger, "CONTEXTO_DESALOJO detectado - será manejado por thread de desalojo");
-            // NO CONSUMIR el cod_op, ya fue leído
-            // El thread de desalojo leerá el PC directamente
-            continue;  // ← Saltar al siguiente ciclo
-        }
+        // ✅ CONTEXTO_DESALOJO ya no se procesa aquí
+        // El thread de desalojo maneja todo el intercambio
 
         switch (cod_op) {
             case MENSAJE_LECTURA:
-                log_info(logger, "Procesando MENSAJE_LECTURA del Worker %d", worker->worker_id);
                 procesar_mensaje_lectura(worker);
                 break;
                 
             case RESULTADO_READ:
-                log_info(logger, "Procesando RESULTADO_READ del Worker %d", worker->worker_id);
                 procesar_resultado_read(worker);
                 break;
                 
             case QUERY_FINALIZADA:
-                log_info(logger, "Procesando QUERY_FINALIZADA del Worker %d", worker->worker_id);
                 procesar_finalizacion_worker(worker);
                 break;
                 
             case ERROR_EJECUCION:
-                log_info(logger, "Procesando ERROR_EJECUCION del Worker %d", worker->worker_id);
                 procesar_error_worker(worker);
                 break;
 
             case END:
-                log_info(logger, "Procesando END del Worker %d", worker->worker_id);
                 procesar_end_worker(worker);
                 break;
 
             case CONTEXTO_DESALOJO:
-                // Si llegamos aquí, nadie está esperando el contexto
-                log_warning(logger, "CONTEXTO_DESALOJO recibido sin estar esperando desalojo");
-                // Consumir el PC para no dejar basura en el socket
+                // No debería llegar aquí si pausar_lectura_socket funciona
+                log_warning(logger, "⚠️ CONTEXTO_DESALOJO recibido por thread de atención");
+                log_warning(logger, "Esto indica un problema de sincronización");
+                // Consumir el PC para no corromper el socket
                 uint32_t pc_descartado;
                 recv(worker->socket_worker, &pc_descartado, sizeof(uint32_t), MSG_WAITALL);
                 log_warning(logger, "PC descartado: %u", pc_descartado);
@@ -1934,6 +2005,10 @@ void eliminar_worker(t_worker* worker) {
         if (worker->worker_id_str != NULL) {
             free(worker->worker_id_str);
         }
+        
+        pthread_mutex_destroy(&worker->mutex_desalojo);
+        pthread_mutex_destroy(&worker->mutex_socket);
+        
         close(worker->socket_worker);
         free(worker);
     }
