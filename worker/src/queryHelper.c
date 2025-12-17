@@ -753,14 +753,18 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
                 void* marco_ptr = memory_get_marco_ptr(pag->marco);
 
                 // Enviar página al Storage
-                storage_escribir_pagina(file_tag, pag->nro_pagina, 
-                                        marco_ptr, memoria->tam_pagina);
+                bool ok = storage_escribir_pagina(file_tag, pag->nro_pagina,
+                                                  marco_ptr, memoria->tam_pagina);
 
-                // Marcar como no modificada
-                pag->modificada = false;
-
-                log_info(logger, "FLUSH: página %s:%u limpiada (modificada=false)",
-                         file_tag, pag->nro_pagina);
+                // Sólo limpiar el bit M si realmente persistió
+                if (ok) {
+                    pag->modificada = false;
+                    log_info(logger, "FLUSH: página %s:%u persistida (modificada=false)",
+                             file_tag, pag->nro_pagina);
+                } else {
+                    log_error(logger, "FLUSH: fallo al persistir página %s:%u (se mantiene modificada=true)",
+                              file_tag, pag->nro_pagina);
+                }
             }
         }
     }
@@ -979,6 +983,14 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
 bool ejecutar_END(uint32_t id) {
     log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
 
+    // Evitar enviar END dos veces para la misma query (ej: END en archivo + END al finalizar loop)
+    static uint32_t last_end_query_id = UINT32_MAX;
+    if (last_end_query_id == id) {
+        log_warning(logger, "## Query %u: END ya ejecutado previamente, se omite re-envío", id);
+        return true;
+    }
+    last_end_query_id = id;
+
     // ENVIAR PC FINAL AL STORAGE ANTES DE FINALIZAR
     if (socket_storage >= 0) {
         log_info(logger, "Enviando PC final al Storage: %u", current_pc);
@@ -1011,6 +1023,11 @@ bool ejecutar_END(uint32_t id) {
             send(socket_storage, WORKER_ID, tam_id, MSG_NOSIGNAL);
             
             log_info(logger, "OP_END (209) enviado al Storage para worker %s", WORKER_ID);
+
+            // Consumir confirmación del Storage para no dejar basura en el socket
+            if (!recibir_respuesta_storage_simple(logger, socket_storage)) {
+                log_warning(logger, "Storage devolvió error/inesperado al confirmar OP_END");
+            }
         }
     }
 

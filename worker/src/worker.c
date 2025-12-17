@@ -626,13 +626,17 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     
     uint32_t size = ntohl(size_network);
     log_info(logger, "Tamaño de página recibida: %u bytes", size);
-    
-    // VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
+
     uint32_t expected_size = WORKER_BLOCK_SIZE;
+    if (expected_size == 0) {
+        log_error(logger, "WORKER_BLOCK_SIZE es 0; no se puede validar tamaño de página");
+        return NULL;
+    }
+
     if (size != expected_size) {
-        log_error(logger, "Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
-                 size, expected_size);
-        size = expected_size; // Forzar el tamaño correcto
+        log_warning(logger,
+                    "Tamaño inesperado de página: recibido=%u, esperado=%u. Se ajusta a %u y se descartan excedentes si los hay.",
+                    size, expected_size, expected_size);
     }
     
     if (size == 0) {
@@ -655,8 +659,8 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    buffer->size = size;
-    buffer->stream = malloc(size);
+    buffer->size = expected_size;
+    buffer->stream = malloc(expected_size);
     
     if (!buffer->stream) {
         log_error(logger, "Error al allocar stream del buffer");
@@ -664,15 +668,53 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    // RECIBIR EXACTAMENTE 'size' BYTES
-    bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
-    if (bytes_recv != (ssize_t)size) {
-        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);
+    uint32_t bytes_a_copiar = (size < expected_size) ? size : expected_size;
+
+    // Recibir exactamente los bytes que vamos a copiar al marco
+    bytes_recv = recv(socket, buffer->stream, bytes_a_copiar, MSG_WAITALL);
+    if (bytes_recv != (ssize_t)bytes_a_copiar) {
+        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, bytes_a_copiar);
         free(buffer->stream);
         free(buffer);
         return NULL;
     }
-    
-    log_info(logger, "Página recibida exitosamente: %u bytes", size);
+
+    // Si el Storage mandó menos de lo esperado, rellenar con ceros
+    if (bytes_a_copiar < expected_size) {
+        memset((char*)buffer->stream + bytes_a_copiar, 0, expected_size - bytes_a_copiar);
+    }
+
+    // Si el Storage declaró más bytes de los esperados, descartar excedentes sin bloquear
+    if (size > expected_size) {
+        uint32_t restantes = size - expected_size;
+        char descartes[1024];
+        int intentos = 0;
+
+        while (restantes > 0 && intentos < 50) {
+            ssize_t leidos = recv(socket, descartes,
+                                  (restantes < sizeof(descartes)) ? restantes : sizeof(descartes),
+                                  MSG_DONTWAIT);
+
+            if (leidos > 0) {
+                restantes -= (uint32_t)leidos;
+                continue;
+            }
+
+            if (leidos == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                usleep(1000);
+                intentos++;
+                continue;
+            }
+
+            break;
+        }
+
+        if (restantes > 0) {
+            log_warning(logger, "Quedaron %u bytes sin descartar (posible desincronización). Intentando limpieza no bloqueante.", restantes);
+            limpiar_buffer_completo(socket);
+        }
+    }
+
+    log_info(logger, "Página recibida exitosamente: %u bytes (copiados=%u, esperado=%u)", size, bytes_a_copiar, expected_size);
     return buffer;
 }
