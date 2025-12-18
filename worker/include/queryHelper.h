@@ -30,4 +30,5 @@ bool ejecutar_END(uint32_t id);
 
 extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
 extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
+extern uint32_t current_query_id;
 #endif

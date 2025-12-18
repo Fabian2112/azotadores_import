@@ -216,11 +216,11 @@ static void escribir_pagina_modificada_a_storage(t_pagina* pagina) {
     int respuesta = ntohl(respuesta_network);
 
     if (respuesta == OP_OK) {
-        log_info(logger, "✓ Página %s:%u escrita exitosamente al Storage", 
+        log_info(logger, "Página %s:%u escrita exitosamente al Storage", 
                  pagina->file_tag, pagina->nro_pagina);
         pagina->modificada = false;
     } else {
-        log_error(logger, "✗ Error al escribir página %s:%u al Storage", 
+        log_error(logger, "Error al escribir página %s:%u al Storage", 
                   pagina->file_tag, pagina->nro_pagina);
     }
 
@@ -271,46 +271,50 @@ static t_pagina* seleccionar_victima_clock(void) {
     }
 
     int total_paginas = list_size(todas_paginas);
-    int intentos = 0;
-    int max_intentos = total_paginas * 2; // Dos vueltas completas
     t_pagina* victima = NULL;
 
-    while (intentos < max_intentos && !victima) {
-        // Ajustar puntero si está fuera de rango
-        if (memoria->puntero_clock >= total_paginas) {
-            memoria->puntero_clock = 0;
-        }
-
+    // CLOCK-M en dos vueltas
+    // Vuelta 1: buscar U=0, M=0 (limpiando U=1)
+    int recorridas = 0;
+    while (recorridas < total_paginas && !victima) {
+        if (memoria->puntero_clock >= total_paginas) memoria->puntero_clock = 0;
         t_pagina* p = list_get(todas_paginas, memoria->puntero_clock);
 
-        // Prioridad 1: página no usada y no modificada
         if (!p->usada && !p->modificada) {
             victima = p;
-            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
             break;
         }
 
-        // Prioridad 2: página no usada pero modificada
-        if (!p->usada && p->modificada) {
-            victima = p;
-            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
-            break;
-        }
-
-        // Dar segunda oportunidad: limpiar bit de uso
-        if (p->usada) {
-            p->usada = false;
-        }
+        if (p->usada) p->usada = false;
 
         memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
-        intentos++;
+        recorridas++;
     }
 
-    // Si no encontramos ninguna después de dos vueltas, tomar la actual
+    // Vuelta 2: buscar U=0, M=1
+    if (!victima) {
+        recorridas = 0;
+        while (recorridas < total_paginas && !victima) {
+            if (memoria->puntero_clock >= total_paginas) memoria->puntero_clock = 0;
+            t_pagina* p = list_get(todas_paginas, memoria->puntero_clock);
+
+            if (!p->usada && p->modificada) {
+                victima = p;
+                break;
+            }
+
+            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
+            recorridas++;
+        }
+    }
+
+    // Si aún no hay víctima, tomar la actual
     if (!victima && !list_is_empty(todas_paginas)) {
         victima = list_get(todas_paginas, memoria->puntero_clock);
-        memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
     }
+
+    // Avanzar puntero para la próxima vez
+    memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
 
     list_destroy(todas_paginas);
     return victima;
@@ -322,7 +326,7 @@ static void liberar_marco(uint32_t marco) {
 }
 
 // Obtener marco libre o aplicar reemplazo
-static uint32_t obtener_marco_libre_o_reemplazar(void) {
+static uint32_t obtener_marco_libre_o_reemplazar(const char* nuevo_file_tag, uint32_t nueva_pagina) {
     // Primero intentar obtener marco libre
     if (!list_is_empty(memoria->marcos_libres)) {
         uint32_t marco = (uint32_t)(intptr_t)list_remove(memoria->marcos_libres, 0);
@@ -331,7 +335,7 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
     }
 
     // No hay marcos libres, aplicar algoritmo de reemplazo
-    log_info(logger, "⚠ MEMORIA LLENA - Aplicando algoritmo de reemplazo: %s", 
+    log_info(logger, "MEMORIA LLENA - Aplicando algoritmo de reemplazo: %s", 
              memoria->algoritmo);
 
     t_pagina* victima = NULL;
@@ -355,6 +359,15 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
              victima->file_tag, victima->nro_pagina, victima->marco,
              victima->modificada ? "SÍ" : "NO");
 
+    // LOG obligatorio de reemplazo
+    if (logger) {
+        log_info(logger,
+                 "## Query %u: Se reemplaza la página %s/%u por la %s/%u",
+                 current_query_id,
+                 victima->file_tag, victima->nro_pagina,
+                 nuevo_file_tag, nueva_pagina);
+    }
+
     // Si está modificada, escribir al Storage
     if (victima->modificada) {
         escribir_pagina_modificada_a_storage(victima);
@@ -362,15 +375,34 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
 
     uint32_t marco_liberado = victima->marco;
 
-    //LOG OBLIGATORIO
-    //log_info(logger, "Query %u: Se libera el Marco: %u perteneciente al - File: %s ",current_query_id, victima->marco, victima->file_tag);
-
     // Marcar página como no presente
     victima->presente = false;
     victima->marco = (uint32_t)-1;
     victima->usada = false;
 
-    log_info(logger, "✓ Marco %u liberado (reemplazo de %s:%u)", 
+    // LOG OBLIGATORIO Liberación de Marco
+    if (logger) {
+        const char* sep = strchr(victima->file_tag, ':');
+        char* file_only = NULL;
+        char* tag_only = NULL;
+        if (sep) {
+            size_t len = (size_t)(sep - victima->file_tag);
+            file_only = malloc(len + 1);
+            memcpy(file_only, victima->file_tag, len);
+            file_only[len] = '\0';
+            tag_only = strdup(sep + 1);
+        } else {
+            file_only = strdup(victima->file_tag);
+            tag_only = strdup("BASE");
+        }
+        log_info(logger,
+                 "Query %u: Se libera el Marco: %u perteneciente al - File: %s - Tag: %s",
+                 current_query_id, victima->marco, file_only, tag_only);
+        free(file_only);
+        free(tag_only);
+    }
+
+    log_info(logger, "Marco %u liberado (reemplazo de %s:%u)", 
              marco_liberado, victima->file_tag, victima->nro_pagina);
 
     return marco_liberado;
@@ -397,7 +429,7 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
     }
 
     // Obtener marco (libre o mediante reemplazo)
-    uint32_t marco = obtener_marco_libre_o_reemplazar();
+    uint32_t marco = obtener_marco_libre_o_reemplazar(file_tag, nro_pagina);
 
     if (marco == (uint32_t)-1) {
         log_error(logger, "CRÍTICO: No se pudo obtener marco para %s:%u", 
@@ -419,8 +451,6 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
         t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
         list_add(tabla->paginas, pagina);
 
-        //LOG OBLIGATORIO
-        //log_info(logger, "Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s", current_query_id, marco, pagina->nro_pagina, pagina->file_tag);
     }
 
     // Copiar datos al marco
@@ -446,7 +476,31 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
     pagina->usada = true;
     pagina->last_used = memory_timestamp();
 
-    log_info(logger, "✓ Página %s:%u cargada en marco %u", file_tag, nro_pagina, marco);
+    // LOG OBLIGATORIO Asignar Marco
+    if (logger) {
+        // Separar file y tag para el log
+        const char* sep = strchr(file_tag, ':');
+        char* file_only = NULL;
+        char* tag_only = NULL;
+        if (sep) {
+            size_t len = (size_t)(sep - file_tag);
+            file_only = malloc(len + 1);
+            memcpy(file_only, file_tag, len);
+            file_only[len] = '\0';
+            tag_only = strdup(sep + 1);
+        } else {
+            file_only = strdup(file_tag);
+            tag_only = strdup("BASE");
+        }
+
+        log_info(logger,
+                 "Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s - Tag: %s",
+                 current_query_id, marco, pagina->nro_pagina, file_only, tag_only);
+        free(file_only);
+        free(tag_only);
+    }
+
+    log_info(logger, "Página %s:%u cargada en marco %u", file_tag, nro_pagina, marco);
 }
 
 
@@ -501,7 +555,7 @@ void memory_liberar_archivo(const char* file_tag) {
     list_remove(memoria->tablas, tabla_index);
     free(tabla);
 
-    log_info(logger, "✓ Liberadas %d páginas de %s", liberadas, file_tag);
+    log_info(logger, "Liberadas %d páginas de %s", liberadas, file_tag);
 }
 
 t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina)

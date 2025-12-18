@@ -20,6 +20,7 @@ static t_query_instruccion instruccion_from_string(const char* str);
 static bool flush_paginas_modificadas_en_memoria(const char* file_tag);
 
 uint32_t current_pc = 0;
+uint32_t current_query_id = 0;
 
 // FUNCIONES AUXILIARES
 
@@ -112,7 +113,7 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
         return;
     }
 
-    log_info(logger, "📤 Enviando PC al Storage: %u", pc);
+    log_info(logger, "Enviando PC al Storage: %u", pc);
     
     // Enviar código especial para PC
     int cod_op_pc = htonl(OP_PROGRAM_COUNTER);
@@ -366,7 +367,7 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     
     // VERIFICACIÓN ESTRICTA
     if (resultado) {
-        log_info(logger, "✅ CREATE %s:%s exitoso en Storage", filename, tag);
+        log_info(logger, "CREATE %s:%s exitoso en Storage", filename, tag);
     } else {
         log_error(logger, "CREATE %s:%s falló en Storage", filename, tag);
         // DETENER LA QUERY INMEDIATAMENTE SI EL CREATE FALLA
@@ -505,10 +506,12 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
         p->last_used = memory_timestamp();
 
         uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
-
-        log_info(logger,
-            "Query %u: ESCRIBIR - Página=%u Marco=%u Dir.Fisica=%u Bytes=%u",
-            id, p->nro_pagina, p->marco, direccion_fisica, bytes_a_escribir);
+        char preview[17] = {0};
+        size_t preview_len = (bytes_a_escribir < 16) ? bytes_a_escribir : 16;
+        memcpy(preview, (char*)marco_ptr + offset_pag, preview_len);
+        preview[16] = '\0';
+        log_info(logger, "## Query %u: Acción: ESCRIBIR - Dirección Física: %u - Valor: '%s'",
+                 id, direccion_fisica, preview);
 
         // ===========================================
         //      AVANZAR AL SIGUIENTE FRAGMENTO
@@ -571,8 +574,10 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
 
         char preview[17] = {0};
-        memcpy(preview, (char*)marco_ptr + offset_pag, 16);
-        log_info(logger, "Query %u: Acción: LEER - Dirección Física: %u - Valor: '%s'", id, direccion_fisica, preview);
+        size_t preview_len = (size_solicitado < 16) ? size_solicitado : 16;
+        memcpy(preview, (char*)marco_ptr + offset_pag, preview_len);
+        preview[16] = '\0';
+        log_info(logger, "## Query %u: Acción: LEER - Dirección Física: %u - Valor: '%s'", id, direccion_fisica, preview);
 
         // Enviar datos al Master
         enviar_resultado_read_a_master(id, file_tag, buffer, size_solicitado);
@@ -1038,7 +1043,7 @@ bool ejecutar_END(uint32_t id) {
         }
     }
 
-    log_info(logger, "Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
+    log_info(logger, "## Query %u finalizada correctamente con END (PC final: %u)", id, current_pc);
     
     // NO RESETEAR current_pc aquí - se hace en ejecutar_query
     

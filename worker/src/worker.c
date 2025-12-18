@@ -317,10 +317,10 @@ int handshake_master_enviar_id(void) {
     log_info(logger, "Respuesta recibida del Master: código %d", respuesta);
     
     if (respuesta == CONFIRMATION) {
-        log_info(logger, "✓ Confirmación recibida correctamente del Master");
+        log_info(logger, "Confirmación recibida correctamente del Master");
         return 0;
     } else {
-        log_error(logger, "✗ Respuesta inesperada del Master: esperaba %d (CONFIRMATION), recibió %d", 
+        log_error(logger, "Respuesta inesperada del Master: esperaba %d (CONFIRMATION), recibió %d", 
                  CONFIRMATION, respuesta);
         return -1;
     }
@@ -508,6 +508,9 @@ void ejecutar_query(t_query* q) {
     bool query_exitosa = true;
     bool end_encontrado = false;
 
+    // Exponer el ID de la query en un global para logs de memoria
+    current_query_id = q->id;
+
     // Notificar inicio de query al Master
     enviar_notificacion_lectura_master(q->id);
 
@@ -520,7 +523,7 @@ void ejecutar_query(t_query* q) {
         // Ignorar líneas vacías y comentarios
         if (strlen(line) == 0 || line[0] == '#') continue;
         
-        log_info(logger, "## Query %u: PC=%u - Instrucción: %s", q->id, pc, line);
+        log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
         if (pc >= q->pc) {
             current_pc = pc;
@@ -532,13 +535,13 @@ void ejecutar_query(t_query* q) {
                 break;
             }
 
+            log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
+
             // Si se ejecutó END, no seguir leyendo el archivo
             if (strcmp(line, "END") == 0) {
                 end_encontrado = true;
                 break;
             }
-            
-            log_info(logger, "## Query %u: - Instrucción procesada: %s", q->id, line);
         }
         
         pc++;
@@ -559,6 +562,7 @@ void ejecutar_query(t_query* q) {
     }
     
     current_pc = 0;
+    current_query_id = 0;
 }
 
 // Cleanup
