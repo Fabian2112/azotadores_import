@@ -141,7 +141,7 @@ static void enviar_pc_a_storage(uint32_t pc, int socket) {
 
 // FUNCIONES DE EJECUCION
 bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
-    log_info(logger, "## Query %u: Ejecutando instrucción: %s", id, line);
+    log_info(logger, "# Query %u: Ejecutando instrucción: %s", id, line);
     
     if (!line || strlen(line) == 0) return true;
 
@@ -153,14 +153,14 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
     }
 
     // LOG DETALLADO DE PARSING
-    log_info(logger, "## Query %u: Token principal: '%s'", id, token);
+    log_info(logger, "# Query %u: Token principal: '%s'", id, token);
     t_query_instruccion inst = instruccion_from_string(token);
     
     char* arg1 = strtok(NULL, " ");
     char* arg2 = strtok(NULL, " ");
     char* arg3 = strtok(NULL, " ");
 
-    log_info(logger, "## Query %u: Args: '%s' '%s' '%s'", id, 
+    log_info(logger, "# Query %u: Args: '%s' '%s' '%s'", id, 
              arg1 ? arg1 : "NULL", 
              arg2 ? arg2 : "NULL", 
              arg3 ? arg3 : "NULL");
@@ -333,7 +333,7 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag, con
 // IMPLEMENTACION DE OPERACIONES
 
 static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
-    log_info(logger, "## Query %u: Ejecutar CREATE %s", id, file_tag);
+    log_info(logger, "# Query %u: Ejecutar CREATE %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
     char* filename;
@@ -381,7 +381,7 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
 
 static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
-    log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
+    log_info(logger, "# Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
 
     char* filename;
     char* tag;
@@ -435,7 +435,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     uint32_t size_total = strlen(contenido);
 
     log_info(logger,
-        "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'",
+        "# Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'",
         id, file_tag, offset, size_total, contenido);
 
     char* filename;
@@ -544,7 +544,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         return false; // Error crítico
     }
 
-    log_info(logger, "## Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
+    log_info(logger, "# Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
              id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
 
     // INTENTAR LEER DESDE MEMORIA INTERNA
@@ -759,7 +759,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 }
 
 static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
-    log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
+    log_info(logger, "# Query %u: Ejecutar FLUSH %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
     char* filename;
@@ -804,7 +804,7 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
 }
 
 static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
-    log_info(logger, "## Query %u: Ejecutar COMMIT %s", id, file_tag);
+    log_info(logger, "# Query %u: Ejecutar COMMIT %s", id, file_tag);
 
     // Parsear file_tag en filename y tag
     char* filename;
@@ -850,7 +850,7 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
 }
 
 static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
-    log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
+    log_info(logger, "# Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
 
     // DECLARAR VARIABLES AL INICIO
     char* filename_origen = NULL;
@@ -953,7 +953,7 @@ cleanup:
 }
 
 static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
-    log_info(logger, "## Query %u: Ejecutar DELETE %s", id, file_tag);
+    log_info(logger, "# Query %u: Ejecutar DELETE %s", id, file_tag);
 
     // DECLARAR VARIABLES
     char* filename = NULL;
@@ -993,7 +993,7 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
 // En queryHelper.c - Simplificar ejecutar_END
 
 bool ejecutar_END(uint32_t id) {
-    log_info(logger, "## Query %u: Ejecutar END (finalizar query)", id);
+    log_info(logger, "# Query %u: Ejecutar END (finalizar query)", id);
 
     // Evitar enviar END dos veces para la misma query (ej: END en archivo + END al finalizar loop)
     static uint32_t last_end_query_id = UINT32_MAX;

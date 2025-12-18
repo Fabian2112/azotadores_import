@@ -514,7 +514,7 @@ void ejecutar_query(t_query* q) {
     // Notificar inicio de query al Master
     enviar_notificacion_lectura_master(q->id);
 
-    log_info(logger, "## Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
+    log_info(logger, "# Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
 
     while (getline(&line, &len, file) != -1) {
         // Soportar archivos con finales de línea LF o CRLF

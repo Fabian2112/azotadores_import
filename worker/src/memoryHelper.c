@@ -396,7 +396,7 @@ static uint32_t obtener_marco_libre_o_reemplazar(const char* nuevo_file_tag, uin
             tag_only = strdup("BASE");
         }
         log_info(logger,
-                 "Query %u: Se libera el Marco: %u perteneciente al - File: %s - Tag: %s",
+                 "## Query %u: Se libera el Marco: %u perteneciente al - File: %s - Tag: %s",
                  current_query_id, victima->marco, file_only, tag_only);
         free(file_only);
         free(tag_only);
@@ -494,7 +494,7 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
         }
 
         log_info(logger,
-                 "Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s - Tag: %s",
+                 "## Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s - Tag: %s",
                  current_query_id, marco, pagina->nro_pagina, file_only, tag_only);
         free(file_only);
         free(tag_only);
