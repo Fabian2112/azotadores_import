@@ -56,6 +56,12 @@ typedef struct {
 } t_worker;
 
 typedef struct {
+    t_worker* worker;
+    t_query* query;
+    int prioridad;
+} t_worker_query_pair;
+
+typedef struct {
     int puerto_escucha;
     char* algoritmo_planificacion;
     int tiempo_aging;

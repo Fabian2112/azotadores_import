@@ -110,6 +110,8 @@ void worker_state_set_ejecutando(uint32_t query_id, uint32_t pc, const char* pat
     worker_state->query_actual_id = query_id;
     worker_state->current_pc = pc;
     worker_state->debe_desalojar = false;
+    worker_state->cancelar_envios = false;        // Limpiar flag que pudo haber quedado por un desalojo previo
+    worker_state->desalojo_en_progreso = false;  // Asegurar que no se piense que hay un desalojo en curso
     
     if (worker_state->query_path) {
         free(worker_state->query_path);
@@ -293,7 +295,9 @@ void* thread_escuchar_master(void* arg) {
                 log_info(logger, "📌 Query: %u | PC: %u", query_id, pc_actual);
                 
                 // ✅ SOLUCIÓN: NO ESPERAR - Enviar PC inmediatamente
+                // Marcar que hay un desalojo en progreso y bloquear envíos
                 worker_state->debe_desalojar = true;
+                worker_state->desalojo_en_progreso = true;
                 worker_state->cancelar_envios = true;
                 
                 // Tomar snapshot del PC actual
@@ -304,7 +308,14 @@ void* thread_escuchar_master(void* arg) {
                 // ✅ ENVIAR INMEDIATAMENTE SIN ESPERAR
                 log_info(logger, "📤 Enviando CONTEXTO inmediato - PC=%u", pc_snapshot);
                 enviar_contexto_desalojo_a_master(pc_snapshot);
-                
+
+                // Contexto enviado: permitir envíos futuros (el desalojo sigue marcado hasta que
+                // el hilo de ejecución confirme el paro). Limpiar solo el flag de bloqueo
+                // de envíos para evitar quedarse permanentemente bloqueado.
+                pthread_mutex_lock(&worker_state->mutex);
+                worker_state->cancelar_envios = false;
+                pthread_mutex_unlock(&worker_state->mutex);
+
                 log_warning(logger, "═══════════════════════════════════════════════");
                 log_info(logger, "✅ Worker listo para recibir nueva query");
                 
@@ -1128,6 +1139,9 @@ void bucle_escuchar_master(void) {
                 // Señalar desalojo
                 worker_state->debe_desalojar = true;
                 
+                op_code cod_op = CONTEXTO_DESALOJO;
+                send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
+
                 pthread_mutex_unlock(&worker_state->mutex);
                 
                 // ✅ ENVIAR PC AL MASTER (corregir tipo a uint32_t)
