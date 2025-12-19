@@ -397,7 +397,7 @@ static uint32_t obtener_marco_libre_o_reemplazar(const char* nuevo_file_tag, uin
         }
         log_info(logger,
                  "## Query %u: Se libera el Marco: %u perteneciente al - File: %s - Tag: %s",
-                 current_query_id, victima->marco, file_only, tag_only);
+                 current_query_id, marco_liberado, file_only, tag_only);
         free(file_only);
         free(tag_only);
     }
