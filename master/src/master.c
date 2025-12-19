@@ -1365,16 +1365,6 @@ void procesar_resultado_read(t_worker* worker) {
         return;
     }
     
-    int num_elementos = list_size(elementos);
-    log_info(logger, "📦 Paquete recibido con %d elementos", num_elementos);
-    
-    if (num_elementos < 4) {
-        log_error(logger, "❌ Paquete incompleto: esperados 4 elementos, recibidos %d", 
-                 num_elementos);
-        list_destroy_and_destroy_elements(elementos, free);
-        return;
-    }
-    
     // Parsear elementos con validación
     uint32_t query_id_recibido;
     void* elem0 = list_get(elementos, 0);

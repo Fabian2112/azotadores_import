@@ -117,8 +117,6 @@ void* recibir_buffer(int* size, int socket_cliente) {
         return NULL;
     }
 
-    log_info(logger, "Tamaño de buffer recibido: %d bytes", *size);
-
     if (*size <= 0) { 
         log_error(logger, "Tamaño de buffer inválido: %d", *size);
         return NULL;
@@ -145,7 +143,6 @@ void* recibir_buffer(int* size, int socket_cliente) {
         return NULL;
     }
 
-    log_info(logger, "Buffer recibido correctamente (%d bytes)", *size);
     return buffer;
 }
 
@@ -279,11 +276,6 @@ t_list* recibir_paquete_desde_buffer(t_log* logger, int socket_cliente) {
     }
     
     free(buffer);
-    
-    if (logger) {
-        log_info(logger, "Paquete deserializado exitosamente - %d elementos, tamaño total: %d bytes", 
-                list_size(valores), buffer_size);
-    }
     
     return valores;
 }

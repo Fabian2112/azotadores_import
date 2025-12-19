@@ -218,12 +218,7 @@ void enviar_resultado_read_a_master(uint32_t query_id, const char* file_tag,
     // ═══════════════════════════════════════════════════════════════════════════
     
     log_info(logger, "📤 Enviando paquete RESULTADO_READ:");
-    log_info(logger, "   - Query: %u", query_id);
-    log_info(logger, "   - File: %s", safe_file_tag);
-    log_info(logger, "   - Size original: %u bytes", size);
-    log_info(logger, "   - Size enviado: %u bytes", size_a_enviar);
-    log_info(logger, "   - Tamaño total paquete: %u bytes", paquete->buffer->size);
-    
+
     enviar_paquete(paquete, socket_master);
     
     log_info(logger, "✅ Resultado READ enviado al Master - Query %u", query_id);
@@ -776,9 +771,6 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         uint32_t bytes_posibles_en_bloque = WORKER_BLOCK_SIZE - offset_en_bloque;
         uint32_t bytes_a_leer_de_bloque = (bytes_restantes < bytes_posibles_en_bloque) ? 
                                          bytes_restantes : bytes_posibles_en_bloque;
-
-        log_info(logger, "Leyendo bloque %u: offset=%u, bytes_a_leer=%u, bytes_restantes=%u", 
-                 bloque_actual, offset_en_bloque, bytes_a_leer_de_bloque, bytes_restantes);
 
         // Solicitar bloque al Storage
         int cod_op = OP_READ;
