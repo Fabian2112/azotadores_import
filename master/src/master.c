@@ -6,23 +6,24 @@
 t_log* logger = NULL;
 t_config_master* config_global = NULL;
 t_list* lista_queries_ready = NULL;
+t_list* lista_queries_exec = NULL; 
 t_list* lista_workers = NULL;
 int contador_query_id = 1;
 pthread_mutex_t mutex_queries;
 pthread_mutex_t mutex_workers;
 pthread_mutex_t mutex_planificacion;
-pthread_t hilo_aging;
 pthread_t hilo_planificador;
 bool sistema_activo = true;
 t_list* lista_todas_queries = NULL;
 
-// NUEVAS VARIABLES PARA PLANIFICADOR ÚNICO
+//   NUEVAS VARIABLES PARA PLANIFICADOR ÚNICO
 pthread_cond_t cond_planificador;
 pthread_mutex_t mutex_cond_planificador;
 bool hay_trabajo_pendiente = false;
 
 
 // ==================== SEÑALIZACIÓN ====================
+
 
 void despertar_planificador(void) {
     pthread_mutex_lock(&mutex_cond_planificador);
@@ -33,13 +34,12 @@ void despertar_planificador(void) {
     log_debug(logger, "🔔 Planificador despertado");
 }
 
-
 // ==================== HILO PLANIFICADOR ÚNICO ====================
 
 void* proceso_planificador(void* args) {
     (void)args;
     log_info(logger, "═══════════════════════════════════════════════");
-    log_info(logger, " HILO PLANIFICADOR INICIADO");
+    log_info(logger, "🚀 HILO PLANIFICADOR INICIADO");
     log_info(logger, "═══════════════════════════════════════════════");
     
     while (sistema_activo) {
@@ -66,87 +66,90 @@ void* proceso_planificador(void* args) {
         usleep(10000); // 10ms
     }
     
-    log_info(logger, "HILO PLANIFICADOR FINALIZADO");
+    log_info(logger, "🛑 HILO PLANIFICADOR FINALIZADO");
     return NULL;
 }
 
+// ==================== AGING INDIVIDUAL POR QUERY ====================
 
-// ==================== AGING ====================
-
-void* proceso_aging(void* args) {
-    (void)args;
-    log_info(logger, "Proceso de aging iniciado");
+void* proceso_aging_individual(void* args) {
+    t_query* query = (t_query*)args;
     
-    while (sistema_activo) {
+    log_info(logger, "🕐 Aging iniciado para Query %d", query->query_id);
+    
+    while (query->aging_activo && sistema_activo) {
         usleep(config_global->tiempo_aging * 1000);
         
-        pthread_mutex_lock(&mutex_queries);
-
-        bool hubo_cambios = false;
-        int cantidad_queries_ready = 0;
+        pthread_mutex_lock(&query->mutex_aging);
         
-        for (int i = 0; i < list_size(lista_queries_ready); i++) {
-            t_query* query = list_get(lista_queries_ready, i);
-            
-            if (query->estado == QUERY_READY) {
-                cantidad_queries_ready++;
-                query->ciclos_en_ready++;
-                
-                if (query->prioridad > 0) {
-                    if (query->ciclos_en_ready >= 1) {
-                        int prioridad_anterior = query->prioridad;
-                        int nueva_prioridad = query->prioridad - 1;
-                        
-                        if (nueva_prioridad < 0) {
-                            nueva_prioridad = 0;
-                        }
-                        
-                        actualizar_prioridad_query(query, nueva_prioridad);
-                        query->ciclos_en_ready = 0;
-                        
-                        hubo_cambios = true;
-                        
-                        log_info(logger, "┌────────────────────────────────────────┐");
-                        log_info(logger, "│         AGING APLICADO                 │");
-                        log_info(logger, "├────────────────────────────────────────┤");
-                        log_info(logger, "│ Query ID:  %-27d │", query->query_id);
-                        log_info(logger, "│ Prioridad: %d -> %-21d │", prioridad_anterior, nueva_prioridad);
-                        log_info(logger, "└────────────────────────────────────────┘");
-                    }
-                }
-            }
+        // Solo aplicar aging si está en READY
+        if (!query->aging_activo) {
+            pthread_mutex_unlock(&query->mutex_aging);
+            break;
         }
         
-        pthread_mutex_unlock(&mutex_queries);
+        if (query->estado != QUERY_READY) {
+            pthread_mutex_unlock(&query->mutex_aging);
+            continue;
+        }
         
-        //   DESPERTAR AL PLANIFICADOR en lugar de llamar directamente
-        if (hubo_cambios) {
-            log_info(logger, "Aging: Despertando planificador por cambios de prioridad...");
+        query->ciclos_en_ready++;
+        
+        if (query->prioridad > 0 && query->ciclos_en_ready >= 1) {
+            int prioridad_anterior = query->prioridad;
+            int nueva_prioridad = query->prioridad - 1;
+            
+            if (nueva_prioridad < 0) {
+                nueva_prioridad = 0;
+            }
+            
+            query->prioridad = nueva_prioridad;
+            query->ciclos_en_ready = 0;
+            
+            pthread_mutex_unlock(&query->mutex_aging);
+            
+            log_info(logger, "┌────────────────────────────────────────┐");
+            log_info(logger, "│    AGING APLICADO - Query %d           │", query->query_id);
+            log_info(logger, "├────────────────────────────────────────┤");
+            log_info(logger, "│ Prioridad: %d → %-21d │", prioridad_anterior, nueva_prioridad);
+            log_info(logger, "└────────────────────────────────────────┘");
+            
+            logging_cambio_prioridad(query->query_id, prioridad_anterior, nueva_prioridad);
+            
+            // Despertar planificador por cambio de prioridad
             despertar_planificador();
+        } else {
+            pthread_mutex_unlock(&query->mutex_aging);
         }
     }
     
-    log_info(logger, "Proceso de aging finalizado");
+    log_info(logger, "🕐 Aging finalizado para Query %d", query->query_id);
     return NULL;
 }
-
 
 // ==================== INICIALIZACIÓN ====================
 
 void inicializar_estructuras_master(void) {
     lista_queries_ready = list_create();
+    lista_queries_exec = list_create();  //   NUEVA LISTA
     lista_workers = list_create();
     lista_todas_queries = list_create();
     
-    if (lista_queries_ready == NULL || lista_workers == NULL || lista_todas_queries == NULL) {
+    if (lista_queries_ready == NULL || lista_queries_exec == NULL || 
+        lista_workers == NULL || lista_todas_queries == NULL) {
         log_error(logger, "Error crítico: No se pudieron crear las listas");
         exit(EXIT_FAILURE);
     }
     
     log_info(logger, "Estructuras inicializadas:");
-    log_info(logger, "   - lista_queries_ready: %p (size: %d)", lista_queries_ready, list_size(lista_queries_ready));
-    log_info(logger, "   - lista_todas_queries: %p (size: %d)", lista_todas_queries, list_size(lista_todas_queries));
-    log_info(logger, "   - lista_workers: %p (size: %d)", lista_workers, list_size(lista_workers));
+    log_info(logger, "   - lista_queries_ready: %p (size: %d)", 
+             lista_queries_ready, list_size(lista_queries_ready));
+    log_info(logger, "   - lista_queries_exec: %p (size: %d)", 
+             lista_queries_exec, list_size(lista_queries_exec));
+    log_info(logger, "   - lista_todas_queries: %p (size: %d)", 
+             lista_todas_queries, list_size(lista_todas_queries));
+    log_info(logger, "   - lista_workers: %p (size: %d)", 
+             lista_workers, list_size(lista_workers));
     
     pthread_mutex_init(&mutex_queries, NULL);
     pthread_mutex_init(&mutex_workers, NULL);
@@ -163,6 +166,9 @@ void destruir_estructuras_master(void) {
     pthread_mutex_lock(&mutex_queries);
     if (lista_queries_ready != NULL) {
         list_destroy_and_destroy_elements(lista_queries_ready, (void*)eliminar_query);
+    }
+    if (lista_queries_exec != NULL) {
+        list_destroy_and_destroy_elements(lista_queries_exec, (void*)eliminar_query);
     }
     if (lista_todas_queries != NULL) { 
         list_destroy_and_destroy_elements(lista_todas_queries, (void*)eliminar_query);
@@ -184,8 +190,7 @@ void destruir_estructuras_master(void) {
     log_info(logger, "Estructuras del Master destruidas");
 }
 
-
-// ==================== SERVIDOR ====================
+// ==================== SERVIDOR ==================== (REVISAR)
 
 void iniciar_servidor_master(void) {
     int socket_servidor = iniciar_servidor(logger, config_global->puerto_escucha);
@@ -318,63 +323,42 @@ t_query* obtener_query_mayor_prioridad(void) {
     return query_mayor;
 }
 
-t_worker_query_pair* buscar_worker_menor_prioridad_unsafe(void) {
-    t_worker* worker_menor = NULL;
-    t_query* query_menor = NULL;
-    int menor_prioridad = -1;
-
-    log_debug(logger, "Buscando worker ocupado con menor prioridad...");
+//   NUEVA: Busca la query con MENOR prioridad en EXEC (mayor número)
+t_query* buscar_query_exec_menor_prioridad(void) {
+    if (list_is_empty(lista_queries_exec)) {
+        return NULL;
+    }
     
-    for (int i = 0; i < list_size(lista_workers); i++) {
-        t_worker* w = list_get(lista_workers, i);
+    t_query* query_menor = NULL;
+    int menor_prioridad = -1;  // Buscamos el MAYOR número (peor prioridad)
+    
+    for (int i = 0; i < list_size(lista_queries_exec); i++) {
+        t_query* q = list_get(lista_queries_exec, i);
         
-        if (!w->conectado || !w->ocupado || w->estado_desalojo || 
-            w->esperando_contexto_desalojo || w->query_actual == -1) {
-            continue;
-        }
-        
-        t_query* query_actual = NULL;
-        for (int j = 0; j < list_size(lista_todas_queries); j++) {
-            t_query* q = list_get(lista_todas_queries, j);
-            if (q && q->query_id == w->query_actual) {
-                query_actual = q;
-                break;
+        if (q->estado == QUERY_EXEC) {
+            if (menor_prioridad == -1 || q->prioridad > menor_prioridad) {
+                menor_prioridad = q->prioridad;
+                query_menor = q;
             }
         }
-        
-        if (query_actual == NULL) {
-            log_warning(logger, 
-                       "Worker %d ocupado pero Query %d no encontrada",
-                       w->worker_id, w->query_actual);
-            continue;
+    }
+    
+    if (query_menor != NULL) {
+        log_debug(logger, "Query en EXEC con menor prioridad: Query %d (prioridad %d, Worker %d)",
+                 query_menor->query_id, query_menor->prioridad, query_menor->worker_asignado);
+    }
+    
+    return query_menor;
+}
+
+t_worker* buscar_worker_libre_unsafe(void) {
+    for (int i = 0; i < list_size(lista_workers); i++) {
+        t_worker* worker = list_get(lista_workers, i);
+        if (worker->conectado && !worker->ocupado && !worker->estado_desalojo) {
+            return worker;
         }
-        
-        if (menor_prioridad == -1 || query_actual->prioridad > menor_prioridad) {
-            menor_prioridad = query_actual->prioridad;
-            worker_menor = w;
-            query_menor = query_actual;
-        }
     }
-    
-    if (worker_menor == NULL || query_menor == NULL) {
-        return NULL;
-    }
-    
-    t_worker_query_pair* pair = malloc(sizeof(t_worker_query_pair));
-    if (pair == NULL) {
-        log_error(logger, "Error al allocar memoria para worker_query_pair");
-        return NULL;
-    }
-    
-    pair->worker = worker_menor;
-    pair->query = query_menor;
-    pair->prioridad = menor_prioridad;
-    
-    log_info(logger, 
-            "Worker con menor prioridad: Worker %d | Query %d | Prioridad %d",
-            worker_menor->worker_id, query_menor->query_id, menor_prioridad);
-    
-    return pair;
+    return NULL;
 }
 
 void planificar_siguiente_query(void) {
@@ -388,10 +372,11 @@ void planificar_siguiente_query(void) {
     pthread_mutex_lock(&mutex_planificacion);
     
     int queries_ready = list_size(lista_queries_ready);
+    int queries_exec = list_size(lista_queries_exec);
     int workers_total = list_size(lista_workers);
     
-    log_info(logger, "Estado: %d queries READY, %d workers totales", 
-             queries_ready, workers_total);
+    log_info(logger, "Estado: %d READY, %d EXEC, %d workers totales", 
+             queries_ready, queries_exec, workers_total);
     
     int workers_libres = 0;
     for (int i = 0; i < workers_total; i++) {
@@ -399,8 +384,6 @@ void planificar_siguiente_query(void) {
         if (w->conectado && !w->ocupado && !w->estado_desalojo) {
             workers_libres++;
         }
-        log_debug(logger, "Worker %d: conectado=%d, ocupado=%d, query_actual=%d",
-                 w->worker_id, w->conectado, w->ocupado, w->query_actual);
     }
     
     log_info(logger, "Workers libres: %d", workers_libres);
@@ -436,20 +419,15 @@ void planificar_siguiente_query(void) {
             log_info(logger, "FIFO: Asignando Query %d → Worker %d", 
                      query->query_id, worker->worker_id);
             
-            //   ASIGNAR WORKER A LA QUERY
             worker->ocupado = true;
             worker->query_actual = query->query_id;
             
-            query->estado = QUERY_EXEC;
-            query->worker_asignado = worker->worker_id;  //   ASIGNACIÓN EXPLÍCITA
-            query->ciclos_en_ready = 0;
-            
-            log_info(logger, "   Query %d asignada a Worker %d", 
-                     query->query_id, query->worker_asignado);
-            
+            //   MOVER A EXEC (detiene aging automáticamente)
             pthread_mutex_unlock(&mutex_planificacion);
             pthread_mutex_unlock(&mutex_workers);
             pthread_mutex_unlock(&mutex_queries);
+            
+            mover_query_a_exec(query, worker->worker_id);
             
             enviar_query_a_ejecutar(worker, query);
             logging_envio_query(query, worker->worker_id);
@@ -496,16 +474,14 @@ void planificar_siguiente_query(void) {
             worker_asignado->ocupado = true;
             worker_asignado->query_actual = query_mayor->query_id;
             
-            query_mayor->estado = QUERY_EXEC;
-            query_mayor->worker_asignado = worker_asignado->worker_id;  //   ASIGNACIÓN
-            query_mayor->ciclos_en_ready = 0;
-            
             log_info(logger, "   Query %d asignada a Worker %d", 
-                     query_mayor->query_id, query_mayor->worker_asignado);
+                     query_mayor->query_id, worker_asignado->worker_id);
             
             pthread_mutex_unlock(&mutex_planificacion);
             pthread_mutex_unlock(&mutex_workers);
             pthread_mutex_unlock(&mutex_queries);
+            
+            mover_query_a_exec(query_mayor, worker_asignado->worker_id);
             
             enviar_query_a_ejecutar(worker_asignado, query_mayor);
             logging_envio_query(query_mayor, worker_asignado->worker_id);
@@ -519,58 +495,61 @@ void planificar_siguiente_query(void) {
             // ❌ NO HAY WORKER LIBRE - EVALUAR DESALOJO
             log_info(logger, "No hay workers libres, evaluando desalojo...");
             
-            t_worker_query_pair* pair = buscar_worker_menor_prioridad_unsafe();
+            //   BUSCAR SOLO EN LISTA EXEC (OPTIMIZADO)
+            t_query* query_exec_menor = buscar_query_exec_menor_prioridad();
             
-            if (pair == NULL) {
-                log_info(logger, "No hay workers para desalojar");
+            if (query_exec_menor == NULL) {
+                log_info(logger, "No hay queries en EXEC para desalojar");
                 list_add(lista_queries_ready, query_mayor);
                 goto cleanup;
             }
             
-            t_worker* worker_menor = pair->worker;
-            t_query* query_actual = pair->query;
-            int prioridad_actual = pair->prioridad;
+            int prioridad_exec = query_exec_menor->prioridad;
             
-            free(pair);
-            
-            if (query_mayor->prioridad < prioridad_actual) {
+            // Comparar prioridades
+            if (query_mayor->prioridad < prioridad_exec) {
                 //   DESALOJO JUSTIFICADO
                 log_info(logger, "🔄 DESALOJO POR PRIORIDAD:");
                 log_info(logger, "   Query nueva: %d (prioridad %d)", 
                         query_mayor->query_id, query_mayor->prioridad);
-                log_info(logger, "   Query actual: %d (prioridad %d) en Worker %d", 
-                        query_actual->query_id, prioridad_actual, worker_menor->worker_id);
+                log_info(logger, "   Query en EXEC: %d (prioridad %d) en Worker %d", 
+                        query_exec_menor->query_id, prioridad_exec, 
+                        query_exec_menor->worker_asignado);
+                
+                t_worker* worker = buscar_worker_por_id(query_exec_menor->worker_asignado);
+                
+                if (worker == NULL || !worker->conectado) {
+                    log_error(logger, "Worker %d no encontrado o desconectado", 
+                             query_exec_menor->worker_asignado);
+                    list_add(lista_queries_ready, query_mayor);
+                    goto cleanup;
+                }
                 
                 pthread_mutex_unlock(&mutex_planificacion);
                 pthread_mutex_unlock(&mutex_queries);
                 
-                desalojar_query_de_worker(worker_menor, "PRIORIDAD");
+                desalojar_query_de_worker(worker, "PRIORIDAD");
                 
-                bool desalojo_exitoso = !worker_menor->ocupado && worker_menor->conectado;
+                bool desalojo_exitoso = !worker->ocupado && worker->conectado;
                 pthread_mutex_unlock(&mutex_workers);
                 
                 if (desalojo_exitoso) {
                     log_info(logger, "  Desalojo exitoso - Asignando Query %d a Worker %d",
-                            query_mayor->query_id, worker_menor->worker_id);
+                            query_mayor->query_id, worker->worker_id);
                     
                     pthread_mutex_lock(&mutex_queries);
                     pthread_mutex_lock(&mutex_workers);
                     
-                    worker_menor->ocupado = true;
-                    worker_menor->query_actual = query_mayor->query_id;
-                    
-                    query_mayor->estado = QUERY_EXEC;
-                    query_mayor->worker_asignado = worker_menor->worker_id;  //   ASIGNACIÓN
-                    query_mayor->ciclos_en_ready = 0;
-                    
-                    log_info(logger, "   Query %d asignada a Worker %d tras desalojo", 
-                             query_mayor->query_id, query_mayor->worker_asignado);
+                    worker->ocupado = true;
+                    worker->query_actual = query_mayor->query_id;
                     
                     pthread_mutex_unlock(&mutex_workers);
                     pthread_mutex_unlock(&mutex_queries);
                     
-                    enviar_query_a_ejecutar(worker_menor, query_mayor);
-                    logging_envio_query(query_mayor, worker_menor->worker_id);
+                    mover_query_a_exec(query_mayor, worker->worker_id);
+                    
+                    enviar_query_a_ejecutar(worker, query_mayor);
+                    logging_envio_query(query_mayor, worker->worker_id);
                     
                     log_info(logger, "  Query %d asignada exitosamente tras desalojo", 
                             query_mayor->query_id);
@@ -579,6 +558,7 @@ void planificar_siguiente_query(void) {
                     
                     pthread_mutex_lock(&mutex_queries);
                     list_add(lista_queries_ready, query_mayor);
+                    iniciar_aging_query(query_mayor);
                     pthread_mutex_unlock(&mutex_queries);
                 }
                 
@@ -586,10 +566,13 @@ void planificar_siguiente_query(void) {
             } 
             else {
                 // ❌ NO SE JUSTIFICA DESALOJO
-                log_info(logger, "Query %d no tiene prioridad suficiente", 
+                log_info(logger, "Query %d no tiene prioridad suficiente para desalojar", 
                         query_mayor->query_id);
+                log_info(logger, "   Query nueva: prioridad %d", query_mayor->prioridad);
+                log_info(logger, "   Menor prioridad en EXEC: %d", prioridad_exec);
                 
                 list_add(lista_queries_ready, query_mayor);
+                iniciar_aging_query(query_mayor);
             }
         }
     }
@@ -606,7 +589,6 @@ cleanup:
     log_info(logger, "🏁 FIN PLANIFICACIÓN");
     log_info(logger, "═══════════════════════════════════════════════");
 }
-
 
 // ==================== MAIN ====================
 
@@ -639,7 +621,7 @@ int main(int argc, char* argv[]) {
     }
     
     log_info(logger, "═══════════════════════════════════════════════");
-    log_info(logger, "        INICIANDO MASTER REFACTORIZADO        ");
+    log_info(logger, "    MASTER REFACTORIZADO CON AGING INDIVIDUAL  ");
     log_info(logger, "═══════════════════════════════════════════════");
     log_info(logger, "Puerto de escucha: %d", config_global->puerto_escucha);
     log_info(logger, "Algoritmo: %s", config_global->algoritmo_planificacion);
@@ -653,12 +635,8 @@ int main(int argc, char* argv[]) {
     pthread_create(&hilo_planificador, NULL, proceso_planificador, NULL);
     log_info(logger, "  Hilo planificador creado");
     
-    // Iniciar aging si está configurado
-    if (config_global->tiempo_aging > 0 && 
-        strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
-        pthread_create(&hilo_aging, NULL, proceso_aging, NULL);
-        log_info(logger, "  Hilo de aging iniciado");
-    }
+    //   YA NO HAY AGING GLOBAL - cada query tiene su propio hilo de aging
+    log_info(logger, "  Sistema de aging individual por query habilitado");
     
     // Iniciar servidor
     iniciar_servidor_master();
@@ -672,12 +650,6 @@ int main(int argc, char* argv[]) {
     despertar_planificador();
     pthread_join(hilo_planificador, NULL);
     log_info(logger, "  Hilo planificador finalizado");
-    
-    if (config_global->tiempo_aging > 0 && 
-        strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") == 0) {
-        pthread_join(hilo_aging, NULL);
-        log_info(logger, "  Hilo de aging finalizado");
-    }
     
     destruir_estructuras_master();
     destruir_config_master(config_global);
@@ -796,7 +768,7 @@ void* atender_query_control(void* args) {
         
         log_info(logger, "Query %d creada exitosamente", nueva_query->query_id);
         
-        // SOLO AGREGAR A READY - NO PLANIFICAR DIRECTAMENTE
+        //   SOLO AGREGAR A READY - NO PLANIFICAR DIRECTAMENTE
         agregar_query_a_ready(nueva_query);
         
         debug_mostrar_estado_queries();
@@ -806,6 +778,7 @@ void* atender_query_control(void* args) {
     close(socket_qc);
     return NULL;
 }
+
 
 // ==================== GESTIÓN DE QUERIES ====================
 
@@ -833,11 +806,15 @@ t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
     }
     
     query->socket_query_control = socket_qc;
-    query->worker_asignado = -1;  //   Inicialmente sin worker asignado
+    query->worker_asignado = -1;
     query->estado = QUERY_READY;
     query->pc = 0;
     query->ciclos_en_ready = 0;
     query->cancelada = false;
+    
+    //   INICIALIZAR AGING INDIVIDUAL
+    query->aging_activo = false;
+    pthread_mutex_init(&query->mutex_aging, NULL);
 
     pthread_mutex_lock(&mutex_queries);
     list_add(lista_todas_queries, query);
@@ -848,6 +825,37 @@ t_query* crear_query(char* path_query, int prioridad, int socket_qc) {
     
     logging_conexion_query_control(query);
     return query;
+}
+
+
+// ==================== CONTROL DE AGING ====================
+
+void iniciar_aging_query(t_query* query) {
+    if (strcmp(config_global->algoritmo_planificacion, "PRIORIDADES") != 0) {
+        return;  // Solo con prioridades
+    }
+    
+    if (config_global->tiempo_aging <= 0) {
+        return;  // Aging deshabilitado
+    }
+    
+    pthread_mutex_lock(&query->mutex_aging);
+    if (!query->aging_activo) {
+        query->aging_activo = true;
+        pthread_create(&query->hilo_aging, NULL, proceso_aging_individual, query);
+        pthread_detach(query->hilo_aging);
+        log_info(logger, "🕐 Aging iniciado para Query %d", query->query_id);
+    }
+    pthread_mutex_unlock(&query->mutex_aging);
+}
+
+void detener_aging_query(t_query* query) {
+    pthread_mutex_lock(&query->mutex_aging);
+    if (query->aging_activo) {
+        query->aging_activo = false;
+        log_info(logger, "🕐 Aging detenido para Query %d", query->query_id);
+    }
+    pthread_mutex_unlock(&query->mutex_aging);
 }
 
 void agregar_query_a_ready(t_query* query) {
@@ -868,16 +876,71 @@ void agregar_query_a_ready(t_query* query) {
     if (!ya_existe) {
         query->ciclos_en_ready = 0;
         query->estado = QUERY_READY;
-        query->worker_asignado = -1;  //   Sin worker al estar en READY
+        query->worker_asignado = -1;
         list_add(lista_queries_ready, query);
         log_info(logger, "  Query %d agregada a READY (total: %d, worker: %d)", 
                  query->query_id, list_size(lista_queries_ready), query->worker_asignado);
+        
+        //   INICIAR AGING INDIVIDUAL
+        iniciar_aging_query(query);
     }
     
     pthread_mutex_unlock(&mutex_queries);
     
-    //   DESPERTAR AL PLANIFICADOR en lugar de planificar directamente
     despertar_planificador();
+}
+
+void mover_query_a_exec(t_query* query, int worker_id) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    // Remover de READY
+    list_remove_element(lista_queries_ready, query);
+    
+    //   DETENER AGING
+    detener_aging_query(query);
+    
+    // Agregar a EXEC
+    query->estado = QUERY_EXEC;
+    query->worker_asignado = worker_id;
+    query->ciclos_en_ready = 0;
+    list_add(lista_queries_exec, query);
+    
+    log_info(logger, "Query %d movida a EXEC (Worker %d). Total EXEC: %d", 
+             query->query_id, worker_id, list_size(lista_queries_exec));
+    
+    pthread_mutex_unlock(&mutex_queries);
+}
+
+void mover_query_a_ready(t_query* query) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    // Remover de EXEC
+    list_remove_element(lista_queries_exec, query);
+    
+    // Agregar a READY
+    query->estado = QUERY_READY;
+    query->worker_asignado = -1;
+    query->ciclos_en_ready = 0;
+    
+    bool ya_existe = false;
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* q = list_get(lista_queries_ready, i);
+        if (q->query_id == query->query_id) {
+            ya_existe = true;
+            break;
+        }
+    }
+    
+    if (!ya_existe) {
+        list_add(lista_queries_ready, query);
+        log_info(logger, "Query %d movida a READY (PC=%d). Total READY: %d", 
+                 query->query_id, query->pc, list_size(lista_queries_ready));
+        
+        //   REINICIAR AGING
+        iniciar_aging_query(query);
+    }
+    
+    pthread_mutex_unlock(&mutex_queries);
 }
 
 t_query* buscar_query_por_id_unsafe(int query_id) {
@@ -1061,8 +1124,14 @@ void procesar_end_worker(t_worker* worker) {
         
         logging_finalizacion_query(query->query_id, worker->worker_id);
         
+        //   REMOVER DE LISTA EXEC
+        list_remove_element(lista_queries_exec, query);
+        
+        //   DETENER AGING (por si acaso)
+        detener_aging_query(query);
+        
         query->estado = QUERY_EXIT;
-        query->worker_asignado = -1;  //   Desvincular worker
+        query->worker_asignado = -1;
         
         list_remove_element(lista_queries_ready, query);
         
@@ -1127,27 +1196,15 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
             log_warning(logger, "⏪ Devolviendo Query %d a READY (estaba en Worker %d)",
                        query->query_id, query->worker_asignado);
             
-            query->estado = QUERY_READY;
-            query->worker_asignado = -1;  //   Desvincular worker
             query->pc = 0;
-            query->ciclos_en_ready = 0;
             
-            bool ya_existe = false;
-            for (int i = 0; i < list_size(lista_queries_ready); i++) {
-                t_query* q = list_get(lista_queries_ready, i);
-                if (q->query_id == query->query_id) {
-                    ya_existe = true;
-                    break;
-                }
-            }
+            pthread_mutex_unlock(&mutex_queries);
             
-            if (!ya_existe) {
-                list_add(lista_queries_ready, query);
-                log_info(logger, "Query %d reingresada a READY (worker: %d)", 
-                         query->query_id, query->worker_asignado);
-            }
+            //   MOVER DE EXEC A READY (reinicia aging)
+            mover_query_a_ready(query);
+        } else {
+            pthread_mutex_unlock(&mutex_queries);
         }
-        pthread_mutex_unlock(&mutex_queries);
     }
     
     worker->query_actual = -1;
@@ -1176,26 +1233,6 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
     log_warning(logger, "════════════════════════════════════════════════════════");
 }
 
-t_worker* buscar_worker_libre_unsafe(void) {
-    for (int i = 0; i < list_size(lista_workers); i++) {
-        t_worker* worker = list_get(lista_workers, i);
-        if (worker->conectado && !worker->ocupado && !worker->estado_desalojo) {
-            return worker;
-        }
-    }
-    return NULL;
-}
-
-void procesar_lectura_worker(t_log* logger, t_worker* worker, void* buffer) {
-    log_info(logger, "Worker %d notifica inicio de operación READ - Query %d", worker->worker_id, worker->query_actual);
-
-    // Liberar buffer
-    if (buffer != NULL) {
-        free(buffer);
-    }
-}
-
-
 // ==================== COMUNICACIÓN ====================
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
@@ -1223,11 +1260,6 @@ void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
     log_info(logger, "   Estado después: query->worker_asignado = %d", query->worker_asignado);
 
     eliminar_paquete(paquete);
-}
-
-void solicitar_desalojo_worker(t_worker* worker) {
-    op_code cod_op = DESALOJAR_QUERY;
-    send(worker->socket_worker, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
 }
 
 
@@ -1367,65 +1399,40 @@ int recibir_contexto_desalojo(t_worker* worker) {
     
     int query_id = worker->query_actual;
     
-    t_query* query = NULL;
-    for (int i = 0; i < list_size(lista_todas_queries); i++) {
-        t_query* q = list_get(lista_todas_queries, i);
-        if (q && q->query_id == query_id) {
-            query = q;
-            break;
-        }
-    }
+    t_query* query = buscar_query_por_id_unsafe(query_id);
     
     if (query != NULL) {
         query->pc = pc_recibido;
-        query->estado = QUERY_READY;
-        query->worker_asignado = -1;  //   Desvincular worker
-        query->ciclos_en_ready = 0;
         
-        log_info(logger, "Query %d desvinculada del Worker %d (worker_asignado = %d)",
-                 query->query_id, worker->worker_id, query->worker_asignado);
+        log_info(logger, "Query %d desvinculada del Worker %d (PC=%u)",
+                 query->query_id, worker->worker_id, pc_recibido);
         
-        bool ya_existe = false;
-        for (int i = 0; i < list_size(lista_queries_ready); i++) {
-            t_query* q = list_get(lista_queries_ready, i);
-            if (q->query_id == query->query_id) {
-                ya_existe = true;
-                break;
-            }
-        }
+        pthread_mutex_unlock(&mutex_queries);
         
-        if (!ya_existe) {
-            list_add(lista_queries_ready, query);
-            log_info(logger, "🔁 Query %d devuelta a READY con PC=%u (total: %d queries)",
-                     query->query_id, pc_recibido, list_size(lista_queries_ready));
-        } else {
-            log_warning(logger, "Query %d ya estaba en READY al recibir contexto", 
-                       query->query_id);
-        }
+        //   MOVER DE EXEC A READY (reinicia aging automáticamente)
+        mover_query_a_ready(query);
         
         logging_desalojo(query->query_id, worker->worker_id, pc_recibido, 
                         "DESALOJO_COMPLETO");
     } else {
         log_error(logger, "❌ Query %d no encontrada al procesar contexto de desalojo", 
                  query_id);
+        pthread_mutex_unlock(&mutex_queries);
     }
     
     // Liberar worker
     pthread_mutex_lock(&worker->mutex_desalojo);
     worker->ocupado = false;
-    worker->query_actual = -1;  //   Sin query asignada
+    worker->query_actual = -1;
     worker->estado_desalojo = false;
     worker->esperando_contexto_desalojo = false;
     pthread_mutex_unlock(&worker->mutex_desalojo);
-    
-    pthread_mutex_unlock(&mutex_queries);
     
     log_info(logger, "  Worker %d liberado tras desalojo exitoso (query_actual: %d)", 
              worker->worker_id, worker->query_actual);
     
     return 0;
 }
-
 
 // ==================== PROCESAMIENTO DE MENSAJES ====================
 
@@ -1644,7 +1651,6 @@ void procesar_mensajes_worker(t_worker* worker) {
              worker->worker_id);
 }
 
-
 // ==================== UTILIDADES ====================
 
 void debug_mostrar_estado_queries(void) {
@@ -1786,6 +1792,7 @@ void enviar_finalizacion_a_query_control(int socket_qc, const char* motivo) {
     send(socket_qc, &tam_motivo, sizeof(uint32_t), MSG_NOSIGNAL);
     send(socket_qc, motivo, tam_motivo, MSG_NOSIGNAL);
 }
+
 
 
 // ==================== CONFIGURACIÓN ====================
@@ -2029,7 +2036,6 @@ void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, const char
     printf("\n");
 }
 
-
 // ==================== UTILIDADES ADICIONALES ====================
 
 void cancelar_query(t_query* query) {
@@ -2044,5 +2050,21 @@ void cancelar_query(t_query* query) {
         }
         finalizar_query(query, "Query Control desconectado");
     }
+}
+
+t_query* buscar_query_por_socket(int socket_qc) {
+    pthread_mutex_lock(&mutex_queries);
+    
+    t_query* query_encontrada = NULL;
+    for (int i = 0; i < list_size(lista_queries_ready); i++) {
+        t_query* query = list_get(lista_queries_ready, i);
+        if (query->socket_query_control == socket_qc) {
+            query_encontrada = query;
+            break;
+        }
+    }
+    
+    pthread_mutex_unlock(&mutex_queries);
+    return query_encontrada;
 }
 

@@ -29,7 +29,7 @@ recv_result_t recv_con_verificacion_desalojo(int socket, void* buffer, size_t si
         pthread_mutex_unlock(&worker_state->mutex);
         
         if (debe_desalojar) {
-            log_warning(logger, "⚠️ Recv interrumpido por desalojo");
+            log_warning(logger, "  Recv interrumpido por desalojo");
             return RECV_INTERRUPTED;
         }
         
@@ -178,7 +178,7 @@ void worker_state_señalar_desalojo(void) {
     worker_state->debe_desalojar = true;
     pthread_mutex_unlock(&worker_state->mutex);
     
-    log_warning(logger, "⚠️ SEÑAL DE DESALOJO ACTIVADA");
+    log_warning(logger, "  SEÑAL DE DESALOJO ACTIVADA");
 }
 
 
@@ -202,13 +202,13 @@ void enviar_contexto_desalojo_a_master(uint32_t pc) {
     if (bytes <= 0) {
         log_error(logger, "Error al enviar PC al Master");
     } else {
-        log_info(logger, "✅ Contexto de desalojo enviado correctamente: PC=%u", pc);
+        log_info(logger, "  Contexto de desalojo enviado correctamente: PC=%u", pc);
     }
 }
 
 // HILO DE ESCUCHA DEL MASTER (NO BLOQUEANTE)
 void* thread_escuchar_master(void* arg) {
-    log_info(logger, "🎧 Hilo de escucha del Master iniciado");
+    log_info(logger, "  Hilo de escucha del Master iniciado");
     
     while (1) {
         log_debug(logger, "Esperando operación del Master...");
@@ -216,16 +216,16 @@ void* thread_escuchar_master(void* arg) {
         op_code cod = recibir_operacion(logger, socket_master);
         
         if (cod == -1) {
-            log_error(logger, "❌ Conexión con Master perdida");
+            log_error(logger, "  Conexión con Master perdida");
             break;
         }
 
-        log_info(logger, "📨 Operación recibida del Master: %d", cod);
+        log_info(logger, "  Operación recibida del Master: %d", cod);
 
         switch (cod) {
             case EJECUTAR_QUERY: {
                 log_info(logger, "═══════════════════════════════════════════════");
-                log_info(logger, "📋 RECIBIDO EJECUTAR_QUERY");
+                log_info(logger, "  RECIBIDO EJECUTAR_QUERY");
                 
                 // Recibir paquete con query_id, pc, path
                 t_list* elementos = recibir_paquete(logger, socket_master);
@@ -269,7 +269,7 @@ void* thread_escuchar_master(void* arg) {
                     free(task);
                 } else {
                     pthread_detach(thread_exec);
-                    log_info(logger, "✅ Hilo de ejecución creado para Query %u", query_id);
+                    log_info(logger, "  Hilo de ejecución creado para Query %u", query_id);
                 }
 
                 list_destroy_and_destroy_elements(elementos, free);
@@ -293,7 +293,7 @@ void* thread_escuchar_master(void* arg) {
                 
                 log_info(logger, "📌 Query: %u | PC: %u", query_id, pc_actual);
                 
-                // ✅ SOLUCIÓN: NO ESPERAR - Enviar PC inmediatamente
+                //   SOLUCIÓN: NO ESPERAR - Enviar PC inmediatamente
                 // Marcar que hay un desalojo en progreso y bloquear envíos
                 worker_state->debe_desalojar = true;
                 worker_state->desalojo_en_progreso = true;
@@ -304,7 +304,7 @@ void* thread_escuchar_master(void* arg) {
                 
                 pthread_mutex_unlock(&worker_state->mutex);
                 
-                // ✅ ENVIAR INMEDIATAMENTE SIN ESPERAR
+                //   ENVIAR INMEDIATAMENTE SIN ESPERAR
                 log_info(logger, "📤 Enviando CONTEXTO inmediato - PC=%u", pc_snapshot);
                 enviar_contexto_desalojo_a_master(pc_snapshot);
 
@@ -316,7 +316,7 @@ void* thread_escuchar_master(void* arg) {
                 pthread_mutex_unlock(&worker_state->mutex);
 
                 log_warning(logger, "═══════════════════════════════════════════════");
-                log_info(logger, "✅ Worker listo para recibir nueva query");
+                log_info(logger, "  Worker listo para recibir nueva query");
                 
                 // El thread de ejecución se detendrá cuando detecte la señal
                 // No necesitamos esperar aquí
@@ -425,7 +425,7 @@ void ejecutar_query_interruptible(t_query_task* task) {
     log_info(logger, "Path: %s", task->path);
     log_info(logger, "═══════════════════════════════════════════════");
 
-    // ✅ INICIALIZAR ESTADO
+    // INICIALIZAR ESTADO
     pthread_mutex_lock(&worker_state->mutex);
     worker_state->query_finalizada_naturalmente = false;
     pthread_mutex_unlock(&worker_state->mutex);
@@ -455,7 +455,7 @@ void ejecutar_query_interruptible(t_query_task* task) {
 
         if (pc_linea >= task->pc_inicial) {
             
-            // ✅ VERIFICAR DESALOJO ANTES DE EJECUTAR
+            // VERIFICAR DESALOJO ANTES DE EJECUTAR
             pthread_mutex_lock(&worker_state->mutex);
             if (worker_state->debe_desalojar) {
                 log_warning(logger, "Desalojo detectado antes de ejecutar PC=%u", pc_linea);
@@ -463,7 +463,7 @@ void ejecutar_query_interruptible(t_query_task* task) {
                 worker_state->pc_a_enviar = pc_linea;
                 worker_state->ejecutando_query = false;
                 
-                // ✅✅✅ SEÑALIZAR EN cond_desalojo (LA CORRECTA) ✅✅✅
+                //     SEÑALIZAR EN cond_desalojo (LA CORRECTA)    
                 pthread_cond_signal(&worker_state->cond_desalojo);
                 
                 pthread_mutex_unlock(&worker_state->mutex);
@@ -487,18 +487,18 @@ void ejecutar_query_interruptible(t_query_task* task) {
             log_info(logger, "## Query %u: ✓ Instrucción PC=%u completada", 
                      task->query_id, pc_linea);
 
-            // ✅ MARCAR FIN DE INSTRUCCIÓN
+            //   MARCAR FIN DE INSTRUCCIÓN
             pthread_mutex_lock(&worker_state->mutex);
             worker_state->ejecutando_instruccion = false;
             
-            // ✅ VERIFICAR DESALOJO DESPUÉS DE EJECUTAR
+            //   VERIFICAR DESALOJO DESPUÉS DE EJECUTAR
             if (worker_state->debe_desalojar) {
                 log_warning(logger, "Desalojo detectado después de ejecutar PC=%u", pc_linea);
                 
                 worker_state->pc_a_enviar = pc_linea + 1;
                 worker_state->ejecutando_query = false;
                 
-                // ✅✅✅ SEÑALIZAR EN cond_desalojo (LA CORRECTA) ✅✅✅
+                //     SEÑALIZAR EN cond_desalojo (LA CORRECTA)    
                 pthread_cond_signal(&worker_state->cond_desalojo);
                 
                 pthread_mutex_unlock(&worker_state->mutex);
@@ -518,13 +518,13 @@ void ejecutar_query_interruptible(t_query_task* task) {
     free(line);
     fclose(file);
 
-    // ✅ FINALIZACIÓN NATURAL
+    //   FINALIZACIÓN NATURAL
     pthread_mutex_lock(&worker_state->mutex);
     
     if (worker_state->debe_desalojar) {
         // Desalojo llegó al final
         worker_state->ejecutando_query = false;
-        pthread_cond_signal(&worker_state->cond_desalojo);  // ✅ Señalizar correcta
+        pthread_cond_signal(&worker_state->cond_desalojo);  //   Señalizar correcta
         pthread_mutex_unlock(&worker_state->mutex);
         return;
     }
@@ -533,17 +533,17 @@ void ejecutar_query_interruptible(t_query_task* task) {
     worker_state->query_finalizada_naturalmente = true;
     worker_state->ejecutando_query = false;
     
-    // ✅ TAMBIÉN señalizar por si el thread de desalojo está esperando
+    //   TAMBIÉN señalizar por si el thread de desalojo está esperando
     pthread_cond_signal(&worker_state->cond_desalojo);
     
     pthread_mutex_unlock(&worker_state->mutex);
 
     // Enviar END
     if (query_exitosa) {
-        log_info(logger, "## Query %u: ✅ Finalizada exitosamente", task->query_id);
+        log_info(logger, "## Query %u:   Finalizada exitosamente", task->query_id);
         ejecutar_END(task->query_id);
     } else {
-        log_error(logger, "## Query %u: ❌ Finalizada con errores", task->query_id);
+        log_error(logger, "## Query %u:   Finalizada con errores", task->query_id);
     }
 
     log_info(logger, "═══════════════════════════════════════════════");
@@ -576,7 +576,7 @@ void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     WORKER_ID = strdup(worker_id);
     log_info(logger, "Worker iniciado. ID: %s", WORKER_ID);
     
-    // ✅ AGREGAR: Inicializar estado thread-safe
+    //   AGREGAR: Inicializar estado thread-safe
     worker_state = malloc(sizeof(t_worker_state));
     pthread_mutex_init(&worker_state->mutex, NULL);
     worker_state->ejecutando_query = false;
@@ -880,7 +880,7 @@ void ejecutar_query(t_query* q) {
     char fullpath[PATH_MAX];
     bool end_encontrado = false;
 
-    // ✅ GUARDAR ESTADO EN worker_state (thread-safe)
+    //   GUARDAR ESTADO EN worker_state (thread-safe)
     pthread_mutex_lock(&worker_state->mutex);
     worker_state->ejecutando_query = true;
     worker_state->query_actual_id = q->id;
@@ -934,19 +934,19 @@ void ejecutar_query(t_query* q) {
         log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
         if (pc >= q->pc) {
-            // ✅ ACTUALIZAR current_pc EN worker_state
+            //   ACTUALIZAR current_pc EN worker_state
             pthread_mutex_lock(&worker_state->mutex);
             worker_state->current_pc = pc;
             pthread_mutex_unlock(&worker_state->mutex);
             current_pc = pc; // Legacy
             
-            // ✅ VERIFICAR SEÑAL DE DESALOJO ANTES DE EJECUTAR
+            //   VERIFICAR SEÑAL DE DESALOJO ANTES DE EJECUTAR
             pthread_mutex_lock(&worker_state->mutex);
             bool debe_desalojar = worker_state->debe_desalojar;
             pthread_mutex_unlock(&worker_state->mutex);
             
             if (debe_desalojar) {
-                log_warning(logger, "⚠️ Desalojo detectado en PC=%u", pc);
+                log_warning(logger, "  Desalojo detectado en PC=%u", pc);
                 free(line);
                 fclose(file);
                 return; // Salir sin ejecutar más instrucciones
@@ -991,7 +991,7 @@ void ejecutar_query(t_query* q) {
         // Ya se envió el error durante la ejecución
     }
     
-    // ✅ RESETEAR ESTADO AL FINALIZAR
+    //   RESETEAR ESTADO AL FINALIZAR
     pthread_mutex_lock(&worker_state->mutex);
     if (worker_state->query_actual_id == q->id) {
         worker_state->ejecutando_query = false;
@@ -1010,7 +1010,7 @@ void worker_cancelar_mensajes_pendientes(void) {
     pthread_mutex_lock(&worker_state->mutex);
     
     log_warning(logger, "═══════════════════════════════════════════════");
-    log_warning(logger, "🚫 CANCELANDO TODOS LOS MENSAJES PENDIENTES AL MASTER");
+    log_warning(logger, "  CANCELANDO TODOS LOS MENSAJES PENDIENTES AL MASTER");
     
     worker_state->cancelar_envios = true;
     
@@ -1041,7 +1041,7 @@ void worker_cancelar_mensajes_pendientes(void) {
         }
     }
     
-    log_warning(logger, "✅ Cancelación de mensajes completada");
+    log_warning(logger, "  Cancelación de mensajes completada");
     log_warning(logger, "═══════════════════════════════════════════════");
     
     pthread_mutex_unlock(&worker_state->mutex);
@@ -1130,7 +1130,7 @@ void bucle_escuchar_master(void) {
                 
                 worker_cancelar_mensajes_pendientes();
 
-                // ✅ USAR worker_state en lugar de variables globales directas
+                //   USAR worker_state en lugar de variables globales directas
                 pthread_mutex_lock(&worker_state->mutex);
 
                 if (!worker_state->ejecutando_query) {
@@ -1156,7 +1156,7 @@ void bucle_escuchar_master(void) {
 
                 pthread_mutex_unlock(&worker_state->mutex);
                 
-                // ✅ ENVIAR PC AL MASTER (corregir tipo a uint32_t)
+                //   ENVIAR PC AL MASTER (corregir tipo a uint32_t)
                 ssize_t bytes_enviados = send(socket_master, &pc_actual, sizeof(uint32_t), 0);
                 
                 if (bytes_enviados <= 0) {
@@ -1177,7 +1177,7 @@ void bucle_escuchar_master(void) {
                 current_pc = 0;
                 query_actual_id = -1;
                 
-                log_info(logger, "✅ Worker liberado y listo para nueva query");
+                log_info(logger, "  Worker liberado y listo para nueva query");
                 log_info(logger, "═══════════════════════════════════════════════");
                 
                 break;
@@ -1258,7 +1258,7 @@ void finalizar_worker(void) {
 
     memory_destroy();
     
-    // ✅ AGREGAR: Destruir worker_state
+    //   AGREGAR: Destruir worker_state
     if (worker_state) {
         pthread_mutex_destroy(&worker_state->mutex);
         if (worker_state->query_path) {
@@ -1370,7 +1370,7 @@ t_buffer* recibir_pagina_storage_interruptible(t_log* logger, int socket) {
     pthread_mutex_lock(&worker_state->mutex);
     if (worker_state->debe_desalojar) {
         pthread_mutex_unlock(&worker_state->mutex);
-        log_warning(logger, "⚠️ Recepción cancelada por desalojo");
+        log_warning(logger, "  Recepción cancelada por desalojo");
         return NULL;
     }
     pthread_mutex_unlock(&worker_state->mutex);
@@ -1431,7 +1431,7 @@ t_buffer* recibir_pagina_storage_interruptible(t_log* logger, int socket) {
         pthread_mutex_lock(&worker_state->mutex);
         if (worker_state->debe_desalojar) {
             pthread_mutex_unlock(&worker_state->mutex);
-            log_warning(logger, "⚠️ Recepción de datos interrumpida por desalojo");
+            log_warning(logger, "  Recepción de datos interrumpida por desalojo");
             free(buffer->stream);
             free(buffer);
             return NULL;

@@ -33,6 +33,11 @@ typedef struct {
     int64_t tiempo_ingreso_ready;
     bool cancelada;
     int ciclos_en_ready;
+    
+    // ✅ NUEVO: Aging individual por query
+    pthread_t hilo_aging;
+    bool aging_activo;
+    pthread_mutex_t mutex_aging;
 } t_query;
 
 typedef struct {
@@ -78,17 +83,17 @@ typedef struct {
 extern t_log* logger;
 extern t_config_master* config_global;
 extern t_list* lista_queries_ready;
+extern t_list* lista_queries_exec;  // NUEVA LISTA PARA QUERIES EN EJECUCIÓN
 extern t_list* lista_workers;
 extern t_list* lista_todas_queries;
 extern int contador_query_id;
 extern pthread_mutex_t mutex_queries;
 extern pthread_mutex_t mutex_workers;
 extern pthread_mutex_t mutex_planificacion;
-extern pthread_t hilo_aging;
 extern pthread_t hilo_planificador;
 extern bool sistema_activo;
 
-// ✅ NUEVAS VARIABLES PARA PLANIFICADOR ÚNICO
+// NUEVAS VARIABLES PARA PLANIFICADOR ÚNICO
 extern pthread_cond_t cond_planificador;
 extern pthread_mutex_t mutex_cond_planificador;
 extern bool hay_trabajo_pendiente;
@@ -108,12 +113,12 @@ void iniciar_servidor_master(void);
 
 void* atender_query_control(void* args);
 void* atender_worker(void* args);
-void* proceso_aging(void* args);
+void* proceso_aging_individual(void* args);
 void* proceso_planificador(void* args);
 
 // ==================== SEÑALIZACIÓN ====================
 
-void despertar_planificador(void);
+void despertar_planificador(void);  
 
 // ==================== PLANIFICACIÓN ====================
 
@@ -125,18 +130,22 @@ t_worker* seleccionar_worker_prioridades(t_query* query_nueva);
 t_worker* obtener_worker_con_menor_prioridad(void);
 t_query* obtener_query_mayor_prioridad(void);
 void actualizar_prioridad_query(t_query* query, int nueva_prioridad);
+t_query* buscar_query_exec_menor_prioridad(void);  
 
 // ==================== GESTIÓN DE QUERIES ====================
 
 t_query* crear_query(char* path_query, int prioridad, int socket_qc);
 void agregar_query_a_ready(t_query* query);
 void mover_query_a_exec(t_query* query, int worker_id);
+void mover_query_a_ready(t_query* query);  
 void finalizar_query(t_query* query, const char* motivo);
 void cancelar_query(t_query* query);
 t_query* buscar_query_por_id(int query_id);
 t_query* buscar_query_por_id_unsafe(int query_id);
 t_query* buscar_query_por_socket(int socket_qc);
 void eliminar_query(t_query* query);
+void iniciar_aging_query(t_query* query);  
+void detener_aging_query(t_query* query);  
 
 // ==================== GESTIÓN DE WORKERS ====================
 
@@ -144,7 +153,7 @@ void procesar_mensaje_lectura(t_worker* worker);
 void procesar_resultado_read(t_worker* worker);
 void procesar_end_worker(t_worker* worker);
 void mostrar_resultado_read_consola(uint32_t query_id, int worker_id, const char* file_tag, uint32_t size_datos, char* datos);
-t_worker* buscar_worker_libre_unsafe(void);
+
 t_worker* crear_worker(int socket_worker, int worker_id);
 void agregar_worker(t_worker* worker);
 void eliminar_worker(t_worker* worker);
@@ -154,6 +163,7 @@ void procesar_lectura_worker(t_log* logger, t_worker* worker, void* buffer);
 void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
 void manejar_desconexion_worker_inmediata(t_worker* worker);
+t_worker* buscar_worker_libre_unsafe(void);
 
 // ==================== COMUNICACIÓN ====================
 
@@ -177,8 +187,6 @@ void logging_envio_lectura(int query_id, int worker_id);
 void logging_desalojo(int query_id, int worker_id, int pc_recuperado, const char* motivo);
 void debug_mostrar_estado_queries(void);
 
-// ==================== UTILIDADES ====================
 
-int contar_queries_en_exec(void);
 
 #endif /* MASTER_H_ */
