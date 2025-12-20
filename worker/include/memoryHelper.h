@@ -35,6 +35,8 @@ typedef struct {
     uint32_t puntero_clock;  // Para algoritmo CLOCK
 } t_memoria_interna;
 
+extern t_memoria_interna* memoria;
+
 // FUNCIONES DE INICIALIZACIÓN Y DESTRUCCIÓN
 void memory_init(uint32_t tam_memoria, uint32_t tam_pagina, uint32_t retardo, const char* algoritmo);
 void memory_destroy(void);
@@ -53,4 +55,7 @@ uint64_t memory_timestamp(void);
 // Nueva función para DELETE
 void memory_liberar_archivo(const char* file_tag);
 
+
+t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina);
+bool storage_escribir_pagina(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size);
 #endif

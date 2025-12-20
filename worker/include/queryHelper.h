@@ -30,4 +30,7 @@ void enviar_mensaje_storage(op_code codigo, void* buffer, size_t size, int socke
 bool ejecutar_END(uint32_t id);
 bool recibir_respuesta_storage_simple_interruptible(t_log* logger, int socket);
 
+extern t_buffer* recibir_pagina_storage(t_log* logger, int socket);
+extern bool recibir_respuesta_storage_simple(t_log* logger, int socket);
+extern uint32_t current_query_id;
 #endif

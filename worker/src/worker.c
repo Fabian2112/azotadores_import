@@ -10,7 +10,6 @@ int socket_master = -1;
 uint32_t WORKER_BLOCK_SIZE = 0;
 char* WORKER_ID = NULL;
 static bool IS_MOCK = false;
-uint32_t current_pc = 0;
 int query_actual_id = -1;
 
 // Estado thread-safe del worker
@@ -341,7 +340,7 @@ void* thread_ejecutar_query(void* arg) {
     worker_state->hilo_ejecucion = pthread_self();
     pthread_mutex_unlock(&worker_state->mutex);
     
-    log_info(logger, "🚀 Iniciando ejecución de Query %u desde PC=%u", 
+    log_info(logger, "   Iniciando ejecución de Query %u desde PC=%u", 
              task->query_id, task->pc_inicial);
     
     // Establecer estado
@@ -422,7 +421,7 @@ bool ejecutar_instruccion_interruptible(uint32_t id, const char* line, uint32_t 
 
 void ejecutar_query_interruptible(t_query_task* task) {
     log_info(logger, "═══════════════════════════════════════════════");
-    log_info(logger, "🚀 INICIANDO Query %u desde PC=%u", task->query_id, task->pc_inicial);
+    log_info(logger, "   INICIANDO Query %u desde PC=%u", task->query_id, task->pc_inicial);
     log_info(logger, "Path: %s", task->path);
     log_info(logger, "═══════════════════════════════════════════════");
 
@@ -866,10 +865,10 @@ int handshake_master_enviar_id(void) {
     log_info(logger, "Respuesta recibida del Master: código %d", respuesta);
     
     if (respuesta == CONFIRMATION) {
-        log_info(logger, "✓ Confirmación recibida correctamente del Master");
+        log_info(logger, "Confirmación recibida correctamente del Master");
         return 0;
     } else {
-        log_error(logger, "✗ Respuesta inesperada del Master: esperaba %d (CONFIRMATION), recibió %d", 
+        log_error(logger, "Respuesta inesperada del Master: esperaba %d (CONFIRMATION), recibió %d", 
                  CONFIRMATION, respuesta);
         return -1;
     }
@@ -879,6 +878,7 @@ int handshake_master_enviar_id(void) {
 // Ejecutar Query
 void ejecutar_query(t_query* q) {
     char fullpath[PATH_MAX];
+    bool end_encontrado = false;
 
     // ✅ GUARDAR ESTADO EN worker_state (thread-safe)
     pthread_mutex_lock(&worker_state->mutex);
@@ -924,14 +924,14 @@ void ejecutar_query(t_query* q) {
 
     enviar_notificacion_lectura_master(q->id);
 
-    log_info(logger, "## Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
+    log_info(logger, "# Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
 
     while (getline(&line, &len, file) != -1) {
         line[strcspn(line, "\n")] = '\0';
         
         if (strlen(line) == 0 || line[0] == '#') continue;
         
-        log_info(logger, "## Query %u: PC=%u - Instrucción: %s", q->id, pc, line);
+        log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
         
         if (pc >= q->pc) {
             // ✅ ACTUALIZAR current_pc EN worker_state
@@ -953,18 +953,25 @@ void ejecutar_query(t_query* q) {
             }
             
             if (!ejecutar_instruccion(q->id, line, pc)) {
-                log_error(logger, "## Query %u: Error crítico en instrucción, abortando", q->id);
+                log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", q->id);
                 query_exitosa = false;
                 break;
             }
             
-            log_info(logger, "## Query %u: - Instrucción procesada: %s", q->id, line);
+            log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
 
             // Actualizar PC para siguiente instrucción
             pthread_mutex_lock(&worker_state->mutex);
             worker_state->current_pc = pc + 1;
             pthread_mutex_unlock(&worker_state->mutex);
             current_pc = pc + 1; // Legacy
+
+            // Si se ejecutó END, no seguir leyendo el archivo
+            if (strcmp(line, "END") == 0) {
+                end_encontrado = true;
+                break;
+            }
+                
         }
         
         pc++;
@@ -975,9 +982,13 @@ void ejecutar_query(t_query* q) {
 
     if (query_exitosa) {
         log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        ejecutar_END(q->id);
+        // Enviar END solo si el archivo no lo contenía
+        if (!end_encontrado) {
+            ejecutar_END(q->id);
+        }
     } else {
         log_error(logger, "## Query %u: Finalizada con errores críticos.", q->id);
+        // Ya se envió el error durante la ejecución
     }
     
     // ✅ RESETEAR ESTADO AL FINALIZAR
@@ -1135,6 +1146,7 @@ void bucle_escuchar_master(void) {
                 uint32_t query_id = worker_state->query_actual_id;
                 
                 log_info(logger, "Query actual: %u, PC actual: %u", query_id, pc_actual);
+                log_info(logger, "## Query %u: Desalojada por pedido del Master", query_id);
                 
                 // Señalar desalojo
                 worker_state->debe_desalojar = true;
@@ -1167,6 +1179,7 @@ void bucle_escuchar_master(void) {
                 
                 log_info(logger, "✅ Worker liberado y listo para nueva query");
                 log_info(logger, "═══════════════════════════════════════════════");
+                
                 break;
             }
 
@@ -1486,13 +1499,17 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
     
     uint32_t size = ntohl(size_network);
     log_info(logger, "Tamaño de página recibida: %u bytes", size);
-    
-    // VERIFICACIÓN CRÍTICA: Si el tamaño es incorrecto, usar el tamaño esperado
+
     uint32_t expected_size = WORKER_BLOCK_SIZE;
+    if (expected_size == 0) {
+        log_error(logger, "WORKER_BLOCK_SIZE es 0; no se puede validar tamaño de página");
+        return NULL;
+    }
+
     if (size != expected_size) {
-        log_error(logger, "Tamaño incorrecto: recibido=%u, esperado=%u. Usando tamaño esperado.", 
-                 size, expected_size);
-        size = expected_size; // Forzar el tamaño correcto
+        log_warning(logger,
+                    "Tamaño inesperado de página: recibido=%u, esperado=%u. Se ajusta a %u y se descartan excedentes si los hay.",
+                    size, expected_size, expected_size);
     }
     
     if (size == 0) {
@@ -1515,8 +1532,8 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    buffer->size = size;
-    buffer->stream = malloc(size);
+    buffer->size = expected_size;
+    buffer->stream = malloc(expected_size);
     
     if (!buffer->stream) {
         log_error(logger, "Error al allocar stream del buffer");
@@ -1524,15 +1541,53 @@ t_buffer* recibir_pagina_storage(t_log* logger, int socket) {
         return NULL;
     }
     
-    // RECIBIR EXACTAMENTE 'size' BYTES
-    bytes_recv = recv(socket, buffer->stream, size, MSG_WAITALL);
-    if (bytes_recv != (ssize_t)size) {
-        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, size);
+    uint32_t bytes_a_copiar = (size < expected_size) ? size : expected_size;
+
+    // Recibir exactamente los bytes que vamos a copiar al marco
+    bytes_recv = recv(socket, buffer->stream, bytes_a_copiar, MSG_WAITALL);
+    if (bytes_recv != (ssize_t)bytes_a_copiar) {
+        log_error(logger, "Error al recibir datos: %zd bytes de %u", bytes_recv, bytes_a_copiar);
         free(buffer->stream);
         free(buffer);
         return NULL;
     }
-    
-    log_info(logger, "Página recibida exitosamente: %u bytes", size);
+
+    // Si el Storage mandó menos de lo esperado, rellenar con ceros
+    if (bytes_a_copiar < expected_size) {
+        memset((char*)buffer->stream + bytes_a_copiar, 0, expected_size - bytes_a_copiar);
+    }
+
+    // Si el Storage declaró más bytes de los esperados, descartar excedentes sin bloquear
+    if (size > expected_size) {
+        uint32_t restantes = size - expected_size;
+        char descartes[1024];
+        int intentos = 0;
+
+        while (restantes > 0 && intentos < 50) {
+            ssize_t leidos = recv(socket, descartes,
+                                  (restantes < sizeof(descartes)) ? restantes : sizeof(descartes),
+                                  MSG_DONTWAIT);
+
+            if (leidos > 0) {
+                restantes -= (uint32_t)leidos;
+                continue;
+            }
+
+            if (leidos == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                usleep(1000);
+                intentos++;
+                continue;
+            }
+
+            break;
+        }
+
+        if (restantes > 0) {
+            log_warning(logger, "Quedaron %u bytes sin descartar (posible desincronización). Intentando limpieza no bloqueante.", restantes);
+            limpiar_buffer_completo(socket);
+        }
+    }
+
+    log_info(logger, "Página recibida exitosamente: %u bytes (copiados=%u, esperado=%u)", size, bytes_a_copiar, expected_size);
     return buffer;
 }

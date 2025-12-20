@@ -1,7 +1,11 @@
 #include "memoryHelper.h"
+#include "queryHelper.h"
+#include <string.h>
+#include <stdlib.h>
+#include <unistd.h>
 
 extern t_log* logger;
-static t_memoria_interna* memoria = NULL;
+t_memoria_interna* memoria = NULL;
 
 // FUNCIONES DE INICIALIZACIÓN Y DESTRUCCIÓN
 void memory_init(uint32_t tam_memoria, uint32_t tam_pagina, uint32_t retardo, const char* algoritmo) {
@@ -85,10 +89,22 @@ void* memory_leer(const char* file_tag, uint32_t nro_pagina) {
     usleep(memoria->retardo * 1000);
 
     t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+    // PAGE FAULT → cargar página
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en lectura (%s, pag=%u)", file_tag, nro_pagina);
-        // Aquí se invocará luego a memory_cargar_pagina()
-        return NULL;
+        t_buffer* buffer = storage_solicitar_pagina(file_tag, nro_pagina);
+        memory_cargar_pagina(file_tag, nro_pagina, buffer);
+        if (buffer) {
+            free(buffer->stream);
+            free(buffer);
+        }
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+        if (!pagina || !pagina->presente) {
+            log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
+            return NULL;
+        }
     }
 
     pagina->last_used = memory_timestamp();
@@ -103,8 +119,20 @@ void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido)
     t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
     if (!pagina || !pagina->presente) {
         log_info(logger, "PAGE FAULT en escritura (%s, pag=%u)", file_tag, nro_pagina);
-        // cargamos la página desde storage si hace falta
-        return;
+        
+        t_buffer* buffer = storage_solicitar_pagina(file_tag, nro_pagina);
+        memory_cargar_pagina(file_tag, nro_pagina, buffer);
+
+        if (buffer) {
+            free(buffer->stream);
+            free(buffer);
+        }
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+        if (!pagina || !pagina->presente) {
+            log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
+            return;
+        }
     }
 
     void* ptr = memory_get_marco_ptr(pagina->marco);
@@ -113,6 +141,8 @@ void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido)
     pagina->modificada = true;
     pagina->usada = true;
     pagina->last_used = memory_timestamp();
+    
+    log_debug(logger, "Escritura OK en %s:%u (marco=%u)", file_tag, nro_pagina, pagina->marco);
 }
 
 // FUNCIONES AUXILIARES
@@ -168,9 +198,10 @@ static void escribir_pagina_modificada_a_storage(t_pagina* pagina) {
     send(socket_storage, &tam_tag, sizeof(uint32_t), MSG_NOSIGNAL);
     send(socket_storage, tag, strlen(tag) + 1, MSG_NOSIGNAL);
 
-    // Enviar número de página (= número de bloque)
-    uint32_t pagina_network = htonl(pagina->nro_pagina);
-    send(socket_storage, &pagina_network, sizeof(uint32_t), MSG_NOSIGNAL);
+    // Enviar offset en bytes (nro_pagina * tam_pagina)
+    uint32_t offset = pagina->nro_pagina * memoria->tam_pagina;
+    uint32_t offset_network = htonl(offset);
+    send(socket_storage, &offset_network, sizeof(uint32_t), MSG_NOSIGNAL);
 
     // Enviar datos del marco
     void* ptr_marco = memory_get_marco_ptr(pagina->marco);
@@ -185,11 +216,11 @@ static void escribir_pagina_modificada_a_storage(t_pagina* pagina) {
     int respuesta = ntohl(respuesta_network);
 
     if (respuesta == OP_OK) {
-        log_info(logger, "✓ Página %s:%u escrita exitosamente al Storage", 
+        log_info(logger, "Página %s:%u escrita exitosamente al Storage", 
                  pagina->file_tag, pagina->nro_pagina);
         pagina->modificada = false;
     } else {
-        log_error(logger, "✗ Error al escribir página %s:%u al Storage", 
+        log_error(logger, "Error al escribir página %s:%u al Storage", 
                   pagina->file_tag, pagina->nro_pagina);
     }
 
@@ -240,46 +271,50 @@ static t_pagina* seleccionar_victima_clock(void) {
     }
 
     int total_paginas = list_size(todas_paginas);
-    int intentos = 0;
-    int max_intentos = total_paginas * 2; // Dos vueltas completas
     t_pagina* victima = NULL;
 
-    while (intentos < max_intentos && !victima) {
-        // Ajustar puntero si está fuera de rango
-        if (memoria->puntero_clock >= total_paginas) {
-            memoria->puntero_clock = 0;
-        }
-
+    // CLOCK-M en dos vueltas
+    // Vuelta 1: buscar U=0, M=0 (limpiando U=1)
+    int recorridas = 0;
+    while (recorridas < total_paginas && !victima) {
+        if (memoria->puntero_clock >= total_paginas) memoria->puntero_clock = 0;
         t_pagina* p = list_get(todas_paginas, memoria->puntero_clock);
 
-        // Prioridad 1: página no usada y no modificada
         if (!p->usada && !p->modificada) {
             victima = p;
-            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
             break;
         }
 
-        // Prioridad 2: página no usada pero modificada
-        if (!p->usada && p->modificada) {
-            victima = p;
-            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
-            break;
-        }
-
-        // Dar segunda oportunidad: limpiar bit de uso
-        if (p->usada) {
-            p->usada = false;
-        }
+        if (p->usada) p->usada = false;
 
         memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
-        intentos++;
+        recorridas++;
     }
 
-    // Si no encontramos ninguna después de dos vueltas, tomar la actual
+    // Vuelta 2: buscar U=0, M=1
+    if (!victima) {
+        recorridas = 0;
+        while (recorridas < total_paginas && !victima) {
+            if (memoria->puntero_clock >= total_paginas) memoria->puntero_clock = 0;
+            t_pagina* p = list_get(todas_paginas, memoria->puntero_clock);
+
+            if (!p->usada && p->modificada) {
+                victima = p;
+                break;
+            }
+
+            memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
+            recorridas++;
+        }
+    }
+
+    // Si aún no hay víctima, tomar la actual
     if (!victima && !list_is_empty(todas_paginas)) {
         victima = list_get(todas_paginas, memoria->puntero_clock);
-        memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
     }
+
+    // Avanzar puntero para la próxima vez
+    memoria->puntero_clock = (memoria->puntero_clock + 1) % total_paginas;
 
     list_destroy(todas_paginas);
     return victima;
@@ -291,7 +326,7 @@ static void liberar_marco(uint32_t marco) {
 }
 
 // Obtener marco libre o aplicar reemplazo
-static uint32_t obtener_marco_libre_o_reemplazar(void) {
+static uint32_t obtener_marco_libre_o_reemplazar(const char* nuevo_file_tag, uint32_t nueva_pagina) {
     // Primero intentar obtener marco libre
     if (!list_is_empty(memoria->marcos_libres)) {
         uint32_t marco = (uint32_t)(intptr_t)list_remove(memoria->marcos_libres, 0);
@@ -300,7 +335,7 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
     }
 
     // No hay marcos libres, aplicar algoritmo de reemplazo
-    log_info(logger, "⚠ MEMORIA LLENA - Aplicando algoritmo de reemplazo: %s", 
+    log_info(logger, "MEMORIA LLENA - Aplicando algoritmo de reemplazo: %s", 
              memoria->algoritmo);
 
     t_pagina* victima = NULL;
@@ -324,6 +359,15 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
              victima->file_tag, victima->nro_pagina, victima->marco,
              victima->modificada ? "SÍ" : "NO");
 
+    // LOG obligatorio de reemplazo
+    if (logger) {
+        log_info(logger,
+                 "## Query %u: Se reemplaza la página %s/%u por la %s/%u",
+                 current_query_id,
+                 victima->file_tag, victima->nro_pagina,
+                 nuevo_file_tag, nueva_pagina);
+    }
+
     // Si está modificada, escribir al Storage
     if (victima->modificada) {
         escribir_pagina_modificada_a_storage(victima);
@@ -336,7 +380,29 @@ static uint32_t obtener_marco_libre_o_reemplazar(void) {
     victima->marco = (uint32_t)-1;
     victima->usada = false;
 
-    log_info(logger, "✓ Marco %u liberado (reemplazo de %s:%u)", 
+    // LOG OBLIGATORIO Liberación de Marco
+    if (logger) {
+        const char* sep = strchr(victima->file_tag, ':');
+        char* file_only = NULL;
+        char* tag_only = NULL;
+        if (sep) {
+            size_t len = (size_t)(sep - victima->file_tag);
+            file_only = malloc(len + 1);
+            memcpy(file_only, victima->file_tag, len);
+            file_only[len] = '\0';
+            tag_only = strdup(sep + 1);
+        } else {
+            file_only = strdup(victima->file_tag);
+            tag_only = strdup("BASE");
+        }
+        log_info(logger,
+                 "## Query %u: Se libera el Marco: %u perteneciente al - File: %s - Tag: %s",
+                 current_query_id, marco_liberado, file_only, tag_only);
+        free(file_only);
+        free(tag_only);
+    }
+
+    log_info(logger, "Marco %u liberado (reemplazo de %s:%u)", 
              marco_liberado, victima->file_tag, victima->nro_pagina);
 
     return marco_liberado;
@@ -363,7 +429,7 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
     }
 
     // Obtener marco (libre o mediante reemplazo)
-    uint32_t marco = obtener_marco_libre_o_reemplazar();
+    uint32_t marco = obtener_marco_libre_o_reemplazar(file_tag, nro_pagina);
 
     if (marco == (uint32_t)-1) {
         log_error(logger, "CRÍTICO: No se pudo obtener marco para %s:%u", 
@@ -384,6 +450,7 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
 
         t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
         list_add(tabla->paginas, pagina);
+
     }
 
     // Copiar datos al marco
@@ -409,7 +476,31 @@ void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* b
     pagina->usada = true;
     pagina->last_used = memory_timestamp();
 
-    log_info(logger, "✓ Página %s:%u cargada en marco %u", file_tag, nro_pagina, marco);
+    // LOG OBLIGATORIO Asignar Marco
+    if (logger) {
+        // Separar file y tag para el log
+        const char* sep = strchr(file_tag, ':');
+        char* file_only = NULL;
+        char* tag_only = NULL;
+        if (sep) {
+            size_t len = (size_t)(sep - file_tag);
+            file_only = malloc(len + 1);
+            memcpy(file_only, file_tag, len);
+            file_only[len] = '\0';
+            tag_only = strdup(sep + 1);
+        } else {
+            file_only = strdup(file_tag);
+            tag_only = strdup("BASE");
+        }
+
+        log_info(logger,
+                 "## Query %u: Se asigna el Marco: %u a la Página: %u perteneciente al - File: %s - Tag: %s",
+                 current_query_id, marco, pagina->nro_pagina, file_only, tag_only);
+        free(file_only);
+        free(tag_only);
+    }
+
+    log_info(logger, "Página %s:%u cargada en marco %u", file_tag, nro_pagina, marco);
 }
 
 
@@ -464,5 +555,143 @@ void memory_liberar_archivo(const char* file_tag) {
     list_remove(memoria->tablas, tabla_index);
     free(tabla);
 
-    log_info(logger, "✓ Liberadas %d páginas de %s", liberadas, file_tag);
+    log_info(logger, "Liberadas %d páginas de %s", liberadas, file_tag);
+}
+
+t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina)
+{
+    if (socket_storage < 0) {
+        log_error(logger, "storage_solicitar_pagina: Storage no conectado");
+        return NULL;
+    }
+
+    log_info(logger, "Solicitando página %s:%u al Storage", file_tag, nro_pagina);
+
+    // 1) Enviar OP_READ
+    int cod_op = htonl(OP_READ);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando OP_READ al Storage");
+        return NULL;
+    }
+
+    // 2) Enviar file_tag
+    uint32_t len_tag = strlen(file_tag) + 1;
+    uint32_t len_tag_net = htonl(len_tag);
+
+    if (send(socket_storage, &len_tag_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, file_tag, len_tag, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando file_tag al Storage");
+        return NULL;
+    }
+
+    // 3) Enviar número de página
+    uint32_t pagina_net = htonl(nro_pagina);
+    if (send(socket_storage, &pagina_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando número de página al Storage");
+        return NULL;
+    }
+
+    // 4) Recibir la página usando la función ya existente
+    t_buffer* buffer = recibir_pagina_storage(logger, socket_storage);
+    if (!buffer) {
+        log_error(logger, "Storage devolvió NULL para %s:%u", file_tag, nro_pagina);
+        return NULL;
+    }
+
+    log_info(logger, "Página recibida desde Storage: %s:%u (%u bytes)",
+             file_tag, nro_pagina, buffer->size);
+
+    return buffer;
+}
+
+bool storage_escribir_pagina(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size)
+{
+    if (socket_storage < 0) {
+        log_error(logger, "storage_escribir_pagina: sin conexión a Storage");
+        return false;
+    }
+
+    // Parsear file_tag => filename, tag
+    char* filename;
+    char* tag;
+
+    char* copia = strdup(file_tag);
+    char* sep = strchr(copia, ':');
+
+    if (sep) {
+        *sep = '\0';
+        filename = strdup(copia);
+        tag = strdup(sep + 1);
+    } else {
+        filename = strdup(copia);
+        tag = strdup("BASE");
+    }
+    free(copia);
+
+    log_info(logger, "Enviando OP_WRITE para %s:%s (pag=%u)", filename, tag, nro_pagina);
+
+    // 1) Enviar OP_WRITE
+    int op = htonl(OP_WRITE);
+    if (send(socket_storage, &op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando OP_WRITE");
+        goto error;
+    }
+
+    // 2) Enviar filename
+    uint32_t len_fn = strlen(filename) + 1;
+    uint32_t len_fn_net = htonl(len_fn);
+
+    if (send(socket_storage, &len_fn_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, filename, len_fn, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando filename");
+        goto error;
+    }
+
+    // 3) Enviar tag
+    uint32_t len_tag = strlen(tag) + 1;
+    uint32_t len_tag_net = htonl(len_tag);
+
+    if (send(socket_storage, &len_tag_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0 ||
+        send(socket_storage, tag, len_tag, MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando tag");
+        goto error;
+    }
+
+    // 4) Enviar offset en bytes (nro_pagina * tam_pagina)
+    uint32_t offset = nro_pagina * memoria->tam_pagina;
+    uint32_t offset_net = htonl(offset);
+    if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando offset");
+        goto error;
+    }
+
+    // 5) Enviar tamaño del bloque/página
+    uint32_t size_net = htonl(data_size);
+    if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        log_error(logger, "Error enviando tamaño de página");
+        goto error;
+    }
+
+    // 6) Enviar los datos
+    if (send(socket_storage, data, data_size, MSG_NOSIGNAL) != (ssize_t)data_size) {
+        log_error(logger, "Error enviando datos de página");
+        goto error;
+    }
+
+    // 7) Confirmación usando función existente
+    if (!recibir_respuesta_storage_simple_interruptible(logger, socket_storage)) {
+        log_error(logger, "Storage devolvió error al escribir %s:%u", file_tag, nro_pagina);
+        goto error;
+    }
+
+    log_info(logger, "Página %s:%u escrita exitosamente en Storage", file_tag, nro_pagina);
+
+    free(filename);
+    free(tag);
+    return true;
+
+error:
+    free(filename);
+    free(tag);
+    return false;
 }
