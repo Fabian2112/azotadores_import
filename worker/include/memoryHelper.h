@@ -43,8 +43,10 @@ void memory_destroy(void);
 
 // FUNCIONES DE ACCESO A MEMORIA
 void* memory_leer(const char* file_tag, uint32_t nro_pagina);
+void* memory_leer_interruptible(const char* file_tag, uint32_t nro_pagina);
 void memory_escribir(const char* file_tag, uint32_t nro_pagina, void* contenido);
 void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* buffer);
+bool storage_escribir_pagina_interruptible(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size);
 
 // FUNCIONES AUXILIARES
 t_tabla_paginas_interna* memory_get_tabla(const char* file_tag);

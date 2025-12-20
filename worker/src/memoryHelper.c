@@ -84,6 +84,75 @@ t_pagina* memory_buscar_pagina(const char* file_tag, uint32_t nro_pagina) {
     return NULL;
 }
 
+void* memory_leer_interruptible(const char* file_tag, uint32_t nro_pagina) {
+    // ✅ VERIFICAR DESALOJO ANTES DE COMENZAR
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return NULL;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    usleep(memoria->retardo * 1000);
+    
+    // ✅ VERIFICAR DESALOJO DESPUÉS DE RETARDO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return NULL;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    t_pagina* pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+    // PAGE FAULT → cargar página de forma interruptible
+    if (!pagina || !pagina->presente) {
+        log_info(logger, "PAGE FAULT en lectura (%s, pag=%u)", file_tag, nro_pagina);
+        
+        // ✅ VERIFICAR DESALOJO ANTES DE SOLICITAR AL STORAGE
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            return NULL;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        t_buffer* buffer = storage_solicitar_pagina_interruptible(file_tag, nro_pagina);
+        
+        // ✅ VERIFICAR DESALOJO DESPUÉS DE SOLICITAR (puede haber tardado)
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            if (buffer) {
+                free(buffer->stream);
+                free(buffer);
+            }
+            return NULL;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        // Cargar página en memoria (sin desalojo aquí, ya verificamos)
+        if (buffer) {
+            memory_cargar_pagina(file_tag, nro_pagina, buffer);
+            free(buffer->stream);
+            free(buffer);
+        }
+        
+        pagina = memory_buscar_pagina(file_tag, nro_pagina);
+
+        if (!pagina || !pagina->presente) {
+            log_error(logger, "Error al cargar página %s:%u después de PAGE FAULT", file_tag, nro_pagina);
+            return NULL;
+        }
+    }
+
+    // Actualizar timestamp y marca de uso (sin verificación aquí para mantener consistencia)
+    pagina->last_used = memory_timestamp();
+    pagina->usada = true;
+
+    return memory_get_marco_ptr(pagina->marco);
+}
+
 // FUNCIONES DE ACCESO A MEMORIA
 void* memory_leer(const char* file_tag, uint32_t nro_pagina) {
     usleep(memoria->retardo * 1000);
@@ -560,6 +629,125 @@ void memory_liberar_archivo(const char* file_tag) {
     log_info(logger, "Liberadas %d páginas de %s", liberadas, file_tag);
 }
 
+t_buffer* storage_solicitar_pagina_interruptible(const char* file_tag, uint32_t nro_pagina)
+{
+    // ✅ VERIFICAR DESALOJO AL INICIO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "storage_solicitar_pagina_interruptible: cancelado por desalojo");
+        return NULL;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    if (socket_storage < 0) {
+        log_error(logger, "storage_solicitar_pagina_interruptible: Storage no conectado");
+        return NULL;
+    }
+
+    log_info(logger, "Solicitando página %s:%u al Storage", file_tag, nro_pagina);
+
+    // 1) Enviar OP_READ
+    int cod_op = htonl(OP_READ);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío OP_READ interrumpido por desalojo");
+        } else {
+            log_error(logger, "Error enviando OP_READ al Storage");
+        }
+        return NULL;
+    }
+
+    // 2) Enviar file_tag - MANTENER MISMA LÓGICA QUE VERSIÓN ORIGINAL
+    uint32_t len_tag = strlen(file_tag) + 1;
+    uint32_t len_tag_net = htonl(len_tag);
+
+    // ⚠️ CORRECCIÓN: Usar el mismo patrón que la versión original
+    if (send(socket_storage, &len_tag_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tamaño file_tag interrumpido por desalojo");
+        } else {
+            log_error(logger, "Error enviando tamaño file_tag al Storage");
+        }
+        return NULL;
+    }
+    
+    if (send(socket_storage, file_tag, len_tag, MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío file_tag interrumpido por desalojo");
+        } else {
+            log_error(logger, "Error enviando file_tag al Storage");
+        }
+        return NULL;
+    }
+
+    // 3) Enviar número de página
+    uint32_t pagina_net = htonl(nro_pagina);
+    if (send(socket_storage, &pagina_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío número de página interrumpido por desalojo");
+        } else {
+            log_error(logger, "Error enviando número de página al Storage");
+        }
+        return NULL;
+    }
+
+    // 4) Recibir la página
+    // ⚠️ CORRECCIÓN IMPORTANTE: Usar la misma función que la versión original
+    // pero envolverla en verificación de desalojo
+    t_buffer* buffer = NULL;
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE RECIBIR
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "⚠️ Recepción página cancelada por desalojo");
+        return NULL;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Usar la función existente recibir_pagina_storage() 
+    // ya que internamente debe manejar la verificación de desalojo
+    buffer = recibir_pagina_storage(logger, socket_storage);
+    
+    if (!buffer) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Recepción página interrumpida por desalojo");
+        } else {
+            log_error(logger, "Storage devolvió NULL para %s:%u", file_tag, nro_pagina);
+        }
+        return NULL;
+    }
+
+    log_info(logger, "Página recibida desde Storage: %s:%u (%u bytes)",
+             file_tag, nro_pagina, buffer->size);
+
+    return buffer;
+}
+
+// Versión original se mantiene exactamente igual
 t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina)
 {
     if (socket_storage < 0) {
@@ -606,6 +794,206 @@ t_buffer* storage_solicitar_pagina(const char* file_tag, uint32_t nro_pagina)
     return buffer;
 }
 
+
+bool storage_escribir_pagina_interruptible(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size)
+{
+    // ✅ VERIFICAR DESALOJO AL INICIO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "storage_escribir_pagina_interruptible: cancelado por desalojo");
+        return false;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    if (socket_storage < 0) {
+        log_error(logger, "storage_escribir_pagina_interruptible: sin conexión a Storage");
+        return false;
+    }
+
+    // Parsear file_tag => filename, tag
+    char* filename = NULL;
+    char* tag = NULL;
+    bool operacion_interrumpida = false;
+
+    char* copia = strdup(file_tag);
+    char* sep = strchr(copia, ':');
+
+    if (sep) {
+        *sep = '\0';
+        filename = strdup(copia);
+        tag = strdup(sep + 1);
+    } else {
+        filename = strdup(copia);
+        tag = strdup("BASE");
+    }
+    free(copia);
+
+    log_info(logger, "Enviando OP_WRITE para %s:%s (pag=%u)", filename, tag, nro_pagina);
+
+    // 1) Enviar OP_WRITE con verificación
+    int op = htonl(OP_WRITE);
+    if (send(socket_storage, &op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío OP_WRITE interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Error enviando OP_WRITE");
+        goto cleanup;
+    }
+
+    // 2) Enviar filename usando función interruptible
+    if (!enviar_string_storage_interruptible(filename, socket_storage)) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío filename interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Error enviando filename");
+        goto cleanup;
+    }
+
+    // 3) Enviar tag usando función interruptible
+    if (!enviar_string_storage_interruptible(tag, socket_storage)) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tag interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Error enviando tag");
+        goto cleanup;
+    }
+
+    // 4) Enviar offset en bytes con verificación
+    uint32_t offset = nro_pagina * memoria->tam_pagina;
+    uint32_t offset_net = htonl(offset);
+    if (send(socket_storage, &offset_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío offset interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Error enviando offset");
+        goto cleanup;
+    }
+
+    // 5) Enviar tamaño del bloque/página con verificación
+    uint32_t size_net = htonl(data_size);
+    if (send(socket_storage, &size_net, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tamaño interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Error enviando tamaño de página");
+        goto cleanup;
+    }
+
+    // 6) Enviar los datos con verificación (en chunks para permitir interrupción)
+    uint32_t bytes_enviados = 0;
+    const uint32_t CHUNK_SIZE = 4096; // Enviar en chunks de 4KB
+    
+    while (bytes_enviados < data_size) {
+        // ✅ VERIFICAR DESALOJO ANTES DE CADA CHUNK
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "⚠️ Envío datos interrumpido por desalojo (enviados %u/%u bytes)", 
+                       bytes_enviados, data_size);
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        uint32_t chunk = (data_size - bytes_enviados < CHUNK_SIZE) ? 
+                         data_size - bytes_enviados : CHUNK_SIZE;
+        
+        ssize_t sent = send(socket_storage, (char*)data + bytes_enviados, chunk, MSG_NOSIGNAL);
+        
+        if (sent <= 0) {
+            pthread_mutex_lock(&worker_state->mutex);
+            bool desalojo = worker_state->debe_desalojar;
+            pthread_mutex_unlock(&worker_state->mutex);
+            
+            if (desalojo) {
+                log_warning(logger, "⚠️ Envío chunk interrumpido por desalojo");
+                operacion_interrumpida = true;
+                goto cleanup;
+            }
+            log_error(logger, "Error enviando datos de página (enviados %u/%u)", 
+                     bytes_enviados, data_size);
+            goto cleanup;
+        }
+        
+        bytes_enviados += sent;
+    }
+
+    // 7) Confirmación usando función interruptible
+    if (!recibir_respuesta_storage_simple_interruptible(logger, socket_storage)) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Recepción confirmación interrumpida por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        log_error(logger, "Storage devolvió error al escribir %s:%u", file_tag, nro_pagina);
+        goto cleanup;
+    }
+
+    // ✅ VERIFICAR DESALOJO FINAL ANTES DE ÉXITO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "⚠️ Operación completada pero desalojo detectado");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    log_info(logger, "Página %s:%u escrita exitosamente en Storage", file_tag, nro_pagina);
+
+cleanup:
+    // Liberar memoria
+    if (filename) free(filename);
+    if (tag) free(tag);
+    
+    // Si la operación fue interrumpida por desalojo, retornar false
+    if (operacion_interrumpida) {
+        return false;
+    }
+    
+    // Verificar si hubo error normal (no desalojo)
+    // La función original retorna false si hay cualquier error
+    // pero para interruptible podríamos considerar éxito parcial
+    return (bytes_enviados == data_size); // Éxito solo si se enviaron todos los bytes
+}
+
+// Versión original se mantiene igual
 bool storage_escribir_pagina(const char* file_tag, uint32_t nro_pagina, void* data, uint32_t data_size)
 {
     if (socket_storage < 0) {

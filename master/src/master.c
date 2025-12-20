@@ -210,107 +210,7 @@ void destruir_estructuras_master(void) {
 }
 
 // ==================== SERVIDOR ==================== (REVISAR)
-/*
-void iniciar_servidor_master(void) {
-    int socket_servidor = iniciar_servidor(logger, config_global->puerto_escucha);
-    
-    if (socket_servidor == -1) {
-        log_error(logger, "Error al iniciar el servidor Master");
-        return;
-    }
-    
-    log_info(logger, "Servidor Master iniciado en puerto %d", config_global->puerto_escucha);
-    log_info(logger, "Esperando conexiones de Query Control y Workers...");
-    
-    while (sistema_activo) {
-        int socket_cliente = esperar_cliente(logger, socket_servidor);
-        
-        if (socket_cliente == -1) {
-            log_error(logger, "Error al aceptar cliente");
-            continue;
-        }
 
-        log_info(logger, "Nuevo cliente conectado - Socket: %d", socket_cliente);
-        
-        // Recibir handshake para identificar tipo de módulo
-        op_code cod_op;
-        ssize_t bytes = recv(socket_cliente, &cod_op, sizeof(op_code), MSG_WAITALL);
-        
-        if (bytes <= 0) {
-            log_warning(logger, "Cliente se desconectó antes del handshake");
-            close(socket_cliente);
-            continue;
-        }
-
-        log_info(logger, "Handshake recibido: código %d", cod_op);
-        
-        // Crear argumentos para el hilo
-        t_args_hilo* args = malloc(sizeof(t_args_hilo));
-        args->socket_cliente = socket_cliente;
-        
-        pthread_t hilo_cliente;
-        const char* nombre_modulo = "Desconocido";
-        
-        switch (cod_op) {
-            case QUERY_CONTROL:
-                nombre_modulo = "Query Control";
-                log_info(logger, "## Se conecta el Query Control - Socket: %d", socket_cliente);
-                args->tipo_modulo = MASTER;
-                pthread_create(&hilo_cliente, NULL, atender_query_control, args);
-                pthread_detach(hilo_cliente);
-                break;
-                
-            case WORKER:
-                nombre_modulo = "Worker";
-                log_info(logger, "## Se conecta un Worker - Socket: %d", socket_cliente);
-                args->tipo_modulo = WORKER;
-                pthread_create(&hilo_cliente, NULL, atender_worker, args);
-                pthread_detach(hilo_cliente);
-                break;
-
-            case HANDSHAKE_WORKER:  // Código 102 - Handshake específico
-                nombre_modulo = "Worker";
-                log_info(logger, "## Se conecta un Worker (HANDSHAKE_WORKER=102) - Socket: %d", socket_cliente);
-                args->tipo_modulo = WORKER;
-                pthread_create(&hilo_cliente, NULL, atender_worker, args);
-                pthread_detach(hilo_cliente);
-                break;
-
-            case HANDSHAKE_QUERY_CONTROL:
-                nombre_modulo = "Query Control";
-                log_info(logger, "## Se conecta el Query Control - Socket: %d", socket_cliente);
-
-                // 1️. ENVIAR CONFIRMACION
-                op_code conf = CONFIRMATION;
-                send(socket_cliente, &conf, sizeof(op_code), 0);
-
-                // 2️. Crear hilo
-                args->tipo_modulo = QUERY_CONTROL;
-                pthread_create(&hilo_cliente, NULL, atender_query_control, args);
-                pthread_detach(hilo_cliente);
-                break;
-                
-            default:
-                log_warning(logger, "Tipo de módulo no reconocido: %d", cod_op);
-                close(socket_cliente);
-                free(args);
-                break;
-        }
-
-        // Log adicional mostrando cantidad actual de módulos conectados
-        if (cod_op == QUERY_CONTROL || cod_op == WORKER || cod_op == HANDSHAKE_WORKER) {
-            pthread_mutex_lock(&mutex_workers);
-            int cantidad_workers = list_size(lista_workers);
-            pthread_mutex_unlock(&mutex_workers);
-            
-            log_info(logger, "## %s conectado - Cantidad de Workers: %d", 
-                     nombre_modulo, cantidad_workers);
-        }
-    }
-    
-    close(socket_servidor);
-}
-*/
 void iniciar_servidor_master(void) {
     int socket_servidor = iniciar_servidor(logger, config_global->puerto_escucha);
     
@@ -824,7 +724,7 @@ void* atender_query_control(void* args) {
         if (path_query == NULL) {
             log_warning(logger, "Query Control (Socket %d) envió datos inválidos o cerró conexión", socket_qc);
             
-            //   CANCELAR QUERY ASOCIADA A ESTE SOCKET
+            // ✅ AGREGAR LOGGING ANTES DE CANCELAR
             pthread_mutex_lock(&mutex_queries);
             t_query* query_asociada = NULL;
             for (int i = 0; i < list_size(lista_todas_queries); i++) {
@@ -836,6 +736,9 @@ void* atender_query_control(void* args) {
             }
             
             if (query_asociada != NULL) {
+                // ✅ AGREGAR ESTA LÍNEA
+                logging_desconexion_query_control(query_asociada);
+                
                 log_warning(logger, "Cancelando Query %d asociada al socket desconectado", 
                            query_asociada->query_id);
                 cancelar_query(query_asociada);
@@ -857,7 +760,6 @@ void* atender_query_control(void* args) {
         
         log_info(logger, "Query %d creada exitosamente", nueva_query->query_id);
         
-        //   SOLO AGREGAR A READY - NO PLANIFICAR DIRECTAMENTE
         agregar_query_a_ready(nueva_query);
         
         debug_mostrar_estado_queries();
@@ -1701,6 +1603,16 @@ int desalojar_worker_seguro(t_worker* worker, const char* motivo) {
     
     if (exito) {
         log_info(logger, "✅ Contexto recibido - PC=%u", pc);
+        
+        // ═══ LOGGING DEL DESALOJO EXITOSO ═══
+        pthread_mutex_lock(&mutex_queries);
+        t_query* query_desalojada = buscar_query_por_id_unsafe(query_id);
+        if (query_desalojada != NULL) {
+            query_desalojada->pc = pc;  // Guardar PC en la query
+            logging_desalojo_query(query_desalojada, worker->worker_id, motivo);
+        }
+        pthread_mutex_unlock(&mutex_queries);
+        
         log_info(logger, "════════════════════════════════════════════════");
         return pc;
     } else {

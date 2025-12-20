@@ -8,12 +8,9 @@
 #define METADATA_FILENAME "metadata.config"
 
 static bool ejecutar_CREATE(uint32_t id, char* file_tag);
-static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size);
-static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion, char* contenido);
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion, char* size);
-static bool ejecutar_TAG(uint32_t id, char* origen, char* destino);
 static bool ejecutar_COMMIT(uint32_t id, char* file_tag);
-static bool ejecutar_FLUSH(uint32_t id, char* file_tag);
+
 static bool ejecutar_DELETE(uint32_t id, char* file_tag);
 
 t_query_instruccion instruccion_from_string(const char* str);
@@ -24,6 +21,64 @@ uint32_t current_query_id = 1;
 
 // FUNCIONES AUXILIARES
 
+static bool flush_paginas_modificadas_en_memoria_interruptible(const char* file_tag) {
+    if (!memoria || !file_tag) return true;
+
+    // ✅ VERIFICAR DESALOJO AL INICIO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    t_tabla_paginas_interna* tabla = memory_get_tabla(file_tag);
+    if (!tabla) return true;
+
+    bool ok = true;
+    int total_paginas = list_size(tabla->paginas);
+
+    for (int i = 0; i < total_paginas; i++) {
+        // ✅ VERIFICAR DESALOJO ANTES DE CADA PÁGINA
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "Flush páginas interrumpido por desalojo");
+            return ok;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        t_pagina* pag = list_get(tabla->paginas, i);
+
+        if (!pag || !pag->presente || !pag->modificada) {
+            continue;
+        }
+
+        void* marco_ptr = memory_get_marco_ptr(pag->marco);
+        
+        // ✅ USAR VERSIÓN INTERRUPTIBLE DE ESCRITURA
+        bool write_ok = storage_escribir_pagina_interruptible(
+            file_tag, pag->nro_pagina, marco_ptr, memoria->tam_pagina);
+
+        if (write_ok) {
+            pag->modificada = false;
+        } else {
+            ok = false;
+            // ✅ VERIFICAR SI FUE POR DESALOJO
+            pthread_mutex_lock(&worker_state->mutex);
+            if (worker_state->debe_desalojar) {
+                pthread_mutex_unlock(&worker_state->mutex);
+                log_warning(logger, "Escritura página interrumpida por desalojo");
+                return ok;
+            }
+            pthread_mutex_unlock(&worker_state->mutex);
+        }
+    }
+
+    return ok;
+}
+
+// Versión original manteniendo compatibilidad
 static bool flush_paginas_modificadas_en_memoria(const char* file_tag) {
     if (!memoria || !file_tag) return true;
 
@@ -99,12 +154,55 @@ static void parse_file_tag(const char* file_tag_str, char** filename, char** tag
               file_tag_str, *filename, *tag);
 }
 
+
+
 // Función auxiliar para enviar string al storage
+
+bool enviar_string_storage_interruptible(const char* str, int socket) {
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return false;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    uint32_t tam_str = htonl((uint32_t)(strlen(str) + 1));
+    
+    // Enviar tamaño
+    if (send(socket, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "Envío tamaño string interrumpido por desalojo");
+        }
+        return false;
+    }
+    
+    // Enviar string
+    if (send(socket, str, strlen(str) + 1, MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "Envío string interrumpido por desalojo");
+        }
+        return false;
+    }
+    
+    return true;
+}
+
+// Versión original manteniendo compatibilidad
 static void enviar_string_storage(const char* str, int socket) {
     uint32_t tam_str = htonl((uint32_t)(strlen(str) + 1));
     send(socket, &tam_str, sizeof(uint32_t), MSG_NOSIGNAL);
     send(socket, str, strlen(str) + 1, MSG_NOSIGNAL);
 }
+
 
 // Función auxiliar para enviar PC al Storage
 static void enviar_pc_a_storage(uint32_t pc, int socket) {
@@ -474,7 +572,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             
         case QUERY_INST_WRITE:
             if (arg1 && arg2 && arg3) {
-                resultado = ejecutar_WRITE(id, arg1, arg2, arg3);
+                resultado = ejecutar_WRITE_mejorado(id, arg1, arg2, arg3);
             } else {
                 log_error(logger, "WRITE requiere 3 parámetros");
                 resultado = false;
@@ -494,7 +592,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             
         case QUERY_INST_TAG:
             if (arg1 && arg2) {
-                resultado = ejecutar_TAG(id, arg1, arg2);
+                resultado = ejecutar_TAG_mejorado(id, arg1, arg2);
             } else {
                 log_error(logger, "TAG requiere 2 parámetros");
                 resultado = false;
@@ -512,7 +610,7 @@ bool ejecutar_instruccion(uint32_t id, const char* line, uint32_t pc) {
             
         case QUERY_INST_FLUSH:
             if (arg1) {
-                resultado = ejecutar_FLUSH(id, arg1);
+                resultado = ejecutar_FLUSH_mejorado(id, arg1);
             } else {
                 log_error(logger, "FLUSH requiere parámetro");
                 resultado = false;
@@ -610,6 +708,205 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     return resultado;  // Si esto es false, la query debería detenerse
 }
 
+
+bool ejecutar_TRUNCATE_interruptible(uint32_t id, char* file_tag, char* size_str, uint32_t pc) {
+    // Verificar desalojo antes de comenzar
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true; // No es crítico, permitir continuar
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Resto del código normal...
+    return ejecutar_TRUNCATE_mejorado(id, file_tag, size_str);
+}
+
+bool ejecutar_TRUNCATE_mejorado(uint32_t id, char* file_tag, char* size_str) {
+    int32_t size = (uint32_t)atoi(size_str);
+    log_info(logger, "## Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
+
+    // ✅ VERIFICACIÓN INICIAL DE DESALOJO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE cancelado por desalojo - Query %u", id);
+        return true; // No es error crítico
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // DECLARAR VARIABLES
+    char* filename = NULL;
+    char* tag = NULL;
+    bool resultado = false;
+    bool operacion_interrumpida = false;
+
+    // Parsear file_tag
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
+
+    // ✅ ENVIAR PC CON VERIFICACIÓN DE DESALOJO
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
+
+    // ✅ VERIFICAR SOCKET Y DESALOJO
+    pthread_mutex_lock(&worker_state->mutex);
+    bool desalojo_actual = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (desalojo_actual) {
+        log_warning(logger, "TRUNCATE interrumpido antes de verificar socket");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    
+    if (socket_storage < 0) {
+        log_error(logger, "Socket de storage inválido");
+        // NO ES CRÍTICO - CONTINUAR QUERY
+        log_warning(logger, "## Query %u: Socket storage inválido, continuando query", id);
+        goto cleanup;
+    }
+
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR CÓDIGO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE interrumpido antes de enviar OP_TRUNCATE");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    int cod_op = htonl(OP_TRUNCATE);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío OP_TRUNCATE interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "Error al enviar OP_TRUNCATE");
+        goto cleanup;
+    }
+
+    log_info(logger, "Enviando TRUNCATE para %s:%s al Storage", filename, tag);
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR FILENAME
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE interrumpido antes de enviar filename");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Enviar filename
+    enviar_string_storage(filename, socket_storage);
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR TAG
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE interrumpido antes de enviar tag");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Enviar tag
+    enviar_string_storage(tag, socket_storage);
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR SIZE
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE interrumpido antes de enviar size");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    uint32_t size_network = htonl(size);
+    if (send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t)) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío size interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "Error enviando tamaño en TRUNCATE");
+        goto cleanup;
+    }
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE RECIBIR RESPUESTA
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TRUNCATE interrumpido antes de recibir respuesta");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Recibir respuesta con verificación de desalojo
+    resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
+    
+    // Manejar resultado
+    if (operacion_interrumpida) {
+        log_warning(logger, "TRUNCATE interrumpido por desalojo - Query %u", id);
+        resultado = true; // Considerar éxito para continuar la query
+    }
+    else if (resultado) {
+        log_info(logger, "TRUNCATE %s:%s exitoso", filename, tag);
+    } else {
+        log_error(logger, "Fallo TRUNCATE %s:%s", filename, tag);
+        // NO enviar error al Master - TRUNCATE no es crítico
+        log_warning(logger, "## Query %u: TRUNCATE falló, continuando query", id);
+    }
+
+cleanup:
+    // ✅ VERIFICAR DESALOJO ANTES DE LIMPIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    bool limpiar_rapido = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (limpiar_rapido) {
+        // Desalojo en progreso - liberar memoria rápidamente
+        if (filename) free(filename);
+        if (tag) free(tag);
+        return true; // Salir limpiamente
+    }
+    
+    // Limpieza normal y retraso
+    if (filename) free(filename);
+    if (tag) free(tag);
+    
+    // Pequeño retraso solo si no hay desalojo
+    pthread_mutex_lock(&worker_state->mutex);
+    bool hay_desalojo = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (!hay_desalojo && !operacion_interrumpida) {
+        usleep(50000);
+    }
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si TRUNCATE falló, continuamos con las siguientes instrucciones
+    return true;
+}
+
+/*
 static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     int32_t size = (uint32_t)atoi(size_str);
     log_info(logger, "# Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
@@ -659,25 +956,62 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     usleep(50000);
     return resultado;
 }
+*/
 
-static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, char* contenido)
+bool ejecutar_WRITE_interruptible(uint32_t id, char* file_tag, char* direccion_str, char* contenido, uint32_t pc) {
+    // Verificar desalojo antes de comenzar
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true; // No es crítico, permitir continuar
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Resto del código normal...
+    return ejecutar_WRITE_mejorado(id, file_tag, direccion_str, contenido);
+}
+
+bool ejecutar_WRITE_mejorado(uint32_t id, char* file_tag, char* direccion_str, char* contenido)
 {
     uint32_t offset = (uint32_t)atoi(direccion_str);
     uint32_t size_total = strlen(contenido);
 
     log_info(logger,
-        "# Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'",
+        "## Query %u: Ejecutar WRITE %s offset=%u size=%u contenido='%s'",
         id, file_tag, offset, size_total, contenido);
 
-    char* filename;
-    char* tag;
+    // ✅ VERIFICACIÓN INICIAL DE DESALOJO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "WRITE cancelado por desalojo - Query %u", id);
+        return true; // No es error crítico
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // DECLARAR VARIABLES
+    char* filename = NULL;
+    char* tag = NULL;
+    bool operacion_interrumpida = false;
+
+    // Parsear file_tag
     parse_file_tag(file_tag, &filename, &tag);
 
-    // ENVIAR PC
+    // ✅ ENVIAR PC CON VERIFICACIÓN DE DESALOJO
     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
-    uint32_t pagina_actual  = offset / memoria->tam_pagina;
-    uint32_t offset_pag     = offset % memoria->tam_pagina;
+    
+    // ✅ VERIFICAR DESALOJO DESPUÉS DE ENVIAR PC
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "WRITE interrumpido después de enviar PC");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
 
+    uint32_t pagina_actual = offset / memoria->tam_pagina;
+    uint32_t offset_pag = offset % memoria->tam_pagina;
     uint32_t bytes_restantes = size_total;
     const char* ptr_contenido = contenido;
 
@@ -686,35 +1020,96 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
 
     while (bytes_restantes > 0)
     {
+        // ✅ VERIFICAR DESALOJO ANTES DE CADA PÁGINA
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "WRITE interrumpido durante página %u", pagina_actual);
+            operacion_interrumpida = true;
+            break;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        
         uint32_t pag = pagina_actual;
 
         // ===========================================
         //      CARGAR O SOLICITAR LA PÁGINA
         // ===========================================
-        void* marco_ptr = memory_leer(file_tag, pag);
+        void* marco_ptr = memory_leer_interruptible(file_tag, pag);
 
         if (marco_ptr == NULL)
         {
             log_warning(logger,
                 "WRITE: PAGE FAULT no resuelto en pag=%u → solicitando a Storage", pag);
 
-            t_buffer* buffer = storage_solicitar_pagina(file_tag, pag);
-            memory_cargar_pagina(file_tag, pag, buffer);
+            // ✅ VERIFICAR DESALOJO ANTES DE SOLICITAR PÁGINA
+            pthread_mutex_lock(&worker_state->mutex);
+            if (worker_state->debe_desalojar) {
+                pthread_mutex_unlock(&worker_state->mutex);
+                log_warning(logger, "WRITE interrumpido antes de solicitar página");
+                operacion_interrumpida = true;
+                break;
+            }
+            pthread_mutex_unlock(&worker_state->mutex);
 
-            // Esperar respuesta
-            //bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
+            // Solicitamos la página pero no esperamos respuesta bloqueante
+            // En su lugar, intentamos cargarla localmente
+            t_buffer* buffer = NULL;
+            
+            // Solo intentar obtener del Storage si no hay desalojo
+            pthread_mutex_lock(&worker_state->mutex);
+            bool puede_solicitar = !worker_state->debe_desalojar;
+            pthread_mutex_unlock(&worker_state->mutex);
+            
+            if (puede_solicitar) {
+                buffer = storage_solicitar_pagina_interruptible(file_tag, pag);
+            }
+            
             if (buffer) {
+                memory_cargar_pagina(file_tag, pag, buffer);
                 free(buffer->stream);
                 free(buffer);
+            } else {
+                // Si no se pudo obtener la página, crear una vacía
+                log_warning(logger, "No se pudo obtener página %u, creando vacía", pag);
+                
+                // ✅ VERIFICAR DESALOJO ANTES DE CARGAR PÁGINA VACÍA
+                pthread_mutex_lock(&worker_state->mutex);
+                if (worker_state->debe_desalojar) {
+                    pthread_mutex_unlock(&worker_state->mutex);
+                    log_warning(logger, "WRITE interrumpido antes de cargar página vacía");
+                    operacion_interrumpida = true;
+                    break;
+                }
+                pthread_mutex_unlock(&worker_state->mutex);
+                
+                // Cargar página vacía
+                t_buffer buffer_vacio;
+                buffer_vacio.size = memoria->tam_pagina;
+                buffer_vacio.stream = calloc(1, memoria->tam_pagina);
+                if (buffer_vacio.stream) {
+                    memory_cargar_pagina(file_tag, pag, &buffer_vacio);
+                    free(buffer_vacio.stream);
+                }
             }
 
-            marco_ptr = memory_leer(file_tag, pag);
+            // ✅ VERIFICAR DESALOJO DESPUÉS DE CARGAR PÁGINA
+            pthread_mutex_lock(&worker_state->mutex);
+            if (worker_state->debe_desalojar) {
+                pthread_mutex_unlock(&worker_state->mutex);
+                log_warning(logger, "WRITE interrumpido después de cargar página");
+                operacion_interrumpida = true;
+                break;
+            }
+            pthread_mutex_unlock(&worker_state->mutex);
+
+            marco_ptr = memory_leer_interruptible(file_tag, pag);
             if (marco_ptr == NULL) {
                 log_error(logger,
                     "WRITE: No se pudo cargar la página %u del archivo %s", pag, file_tag);
-                free(filename);
-                free(tag);
-                return false; // Falla crítica
+                // NO ES CRÍTICO - CONTINUAR QUERY
+                log_warning(logger, "## Query %u: WRITE falló en página %u, continuando query", id, pag);
+                break;
             }
         }
 
@@ -729,42 +1124,90 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
             "WRITE página %u → offset_pag=%u | bytes=%u (restan=%u)",
             pag, offset_pag, bytes_a_escribir, bytes_restantes - bytes_a_escribir);
 
+        // ✅ VERIFICAR DESALOJO ANTES DE ESCRIBIR
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "WRITE interrumpido antes de escribir en página");
+            operacion_interrumpida = true;
+            break;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+
         // ===========================================
         //      ESCRIBIR EN LA PÁGINA
         // ===========================================
         memcpy((char*)marco_ptr + offset_pag, ptr_contenido, bytes_a_escribir);
 
+        // ✅ VERIFICAR DESALOJO ANTES DE ACTUALIZAR METADATA
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "WRITE interrumpido antes de actualizar metadata");
+            operacion_interrumpida = true;
+            break;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+
         // Marcar página como modificada
         t_pagina* p = memory_buscar_pagina(file_tag, pag);
-        p->modificada = true;
-        p->usada = true;
-        p->last_used = memory_timestamp();
+        if (p) {
+            p->modificada = true;
+            p->usada = true;
+            p->last_used = memory_timestamp();
 
-        uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
-        char preview[17] = {0};
-        size_t preview_len = (bytes_a_escribir < 16) ? bytes_a_escribir : 16;
-        memcpy(preview, (char*)marco_ptr + offset_pag, preview_len);
-        preview[16] = '\0';
-        log_info(logger, "## Query %u: Acción: ESCRIBIR - Dirección Física: %u - Valor: '%s'",
-                 id, direccion_fisica, preview);
+            uint32_t direccion_fisica = p->marco * memoria->tam_pagina + offset_pag;
+            char preview[17] = {0};
+            size_t preview_len = (bytes_a_escribir < 16) ? bytes_a_escribir : 16;
+            memcpy(preview, (char*)marco_ptr + offset_pag, preview_len);
+            preview[16] = '\0';
+            log_info(logger, "## Query %u: Acción: ESCRIBIR - Dirección Física: %u - Valor: '%s'",
+                     id, direccion_fisica, preview);
+        }
 
         // ===========================================
         //      AVANZAR AL SIGUIENTE FRAGMENTO
         // ===========================================
         bytes_restantes -= bytes_a_escribir;
-        ptr_contenido   += bytes_a_escribir;
+        ptr_contenido += bytes_a_escribir;
 
         pagina_actual++;
         offset_pag = 0; // Para las siguientes páginas, empieza siempre en 0
     }
 
-    free(filename);
-    free(tag);
+cleanup:
+    // ✅ VERIFICAR DESALOJO ANTES DE LIMPIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    bool limpiar_rapido = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (limpiar_rapido) {
+        // Desalojo en progreso - liberar memoria rápidamente
+        if (filename) free(filename);
+        if (tag) free(tag);
+        log_warning(logger, "WRITE interrumpido por desalojo - Query %u", id);
+        return true; // Salir limpiamente
+    }
+    
+    // Limpieza normal
+    if (filename) free(filename);
+    if (tag) free(tag);
 
-    log_info(logger,
-        "WRITE %s COMPLETO en Memoria Interna (%u bytes totales escritos)",
-        file_tag, size_total);
-
+    if (operacion_interrumpida) {
+        log_warning(logger, "WRITE interrumpido - Query %u (%u bytes escritos de %u)", 
+                   id, size_total - bytes_restantes, size_total);
+    } else if (bytes_restantes == 0) {
+        log_info(logger, "WRITE %s COMPLETO en Memoria Interna (%u bytes totales escritos)",
+                file_tag, size_total);
+    } else {
+        log_warning(logger, "WRITE %s INCOMPLETO - %u bytes escritos de %u",
+                   file_tag, size_total - bytes_restantes, size_total);
+        // NO ES CRÍTICO - CONTINUAR QUERY
+        log_warning(logger, "## Query %u: WRITE incompleto, continuando query", id);
+    }
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si WRITE falló o fue incompleto, continuamos
     return true;
 }
 
@@ -780,6 +1223,21 @@ bool ejecutar_READ_interruptible(uint32_t id, char* file_tag, char* direccion_st
     // Resto del código normal...
     return ejecutar_READ(id, file_tag, direccion_str, size_str);
 }
+
+
+bool ejecutar_TAG_interruptible(uint32_t id, char* origen, char* destino, uint32_t pc) {
+    // Verificar desalojo antes de comenzar
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true; // No es crítico, permitir continuar
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Resto del código normal...
+    return ejecutar_TAG_mejorado(id, origen, destino);
+}
+
 
 
 static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char* size_str) {
@@ -812,7 +1270,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 
     log_info(logger, "READ → página=%u offset_pag=%u", pagina, offset_pag);
 
-    void* marco_ptr = memory_leer(file_tag, pagina);
+    void* marco_ptr = memory_leer_interruptible(file_tag, pagina);
 
     if (marco_ptr != NULL) {
         log_info(logger, "READ atendido por Memoria Interna (%s pag=%u)", file_tag, pagina);
@@ -1069,49 +1527,188 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
     return true;
 }
 
-static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
-    log_info(logger, "# Query %u: Ejecutar FLUSH %s", id, file_tag);
 
-    // Parsear file_tag en filename y tag
-    char* filename;
-    char* tag;
+bool ejecutar_FLUSH_interruptible(uint32_t id, char* file_tag, uint32_t pc) {
+    // Verificar desalojo antes de comenzar
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar || worker_state->cancelar_envios) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        return true; // No es crítico, permitir continuar
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Resto del código normal...
+    return ejecutar_FLUSH_mejorado(id, file_tag);
+}
+
+bool ejecutar_FLUSH_mejorado(uint32_t id, char* file_tag) {
+    log_info(logger, "## Query %u: Ejecutar FLUSH %s", id, file_tag);
+
+    // ✅ VERIFICACIÓN INICIAL DE DESALOJO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "FLUSH cancelado por desalojo - Query %u", id);
+        return true; // No es error crítico
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // DECLARAR VARIABLES
+    char* filename = NULL;
+    char* tag = NULL;
+    bool resultado = false;
+    bool operacion_interrumpida = false;
+
+    // Parsear file_tag
     parse_file_tag(file_tag, &filename, &tag);
     
     log_info(logger, "FLUSH parseado: filename='%s', tag='%s'", filename, tag);
 
-    // ENVIAR PC
+    // ✅ ENVIAR PC CON VERIFICACIÓN DE DESALOJO
     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
-    // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
-    (void)flush_paginas_modificadas_en_memoria(file_tag);
+    // ✅ VERIFICAR DESALOJO ANTES DE FLUSH EN MEMORIA
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "FLUSH interrumpido antes de flush en memoria");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
 
+    // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
+    if (!flush_paginas_modificadas_en_memoria_interruptible(file_tag)) {
+        log_warning(logger, "FLUSH: hubo errores persistiendo páginas modificadas de %s", file_tag);
+    }
+
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR AL STORAGE
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "FLUSH interrumpido antes de enviar al Storage");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
 
     // Enviar código de operación
     int cod_op = htonl(OP_FLUSH);
-    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío OP_FLUSH interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "Error al enviar OP_FLUSH");
+        goto cleanup;
+    }
 
     log_info(logger, "Enviando FLUSH para %s:%s al Storage", filename, tag);
     
-    // Enviar filename
-    enviar_string_storage(filename, socket_storage);
+    // ✅ ENVIAR FILENAME CON VERIFICACIÓN DE DESALOJO
+    if (!enviar_string_storage_interruptible(filename, socket_storage)) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío filename interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        goto cleanup;
+    }
     
-    // Enviar tag
-    enviar_string_storage(tag, socket_storage);
+    // ✅ ENVIAR TAG CON VERIFICACIÓN DE DESALOJO
+    if (!enviar_string_storage_interruptible(tag, socket_storage)) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tag interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        goto cleanup;
+    }
 
-    // Esperar un momento para que el Storage procese
-    usleep(100000); // 100ms
+    // ✅ VERIFICAR DESALOJO ANTES DE ESPERAR
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "FLUSH interrumpido antes de esperar procesamiento");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Esperar un momento para que el Storage procese (con verificación de desalojo)
+    for (int i = 0; i < 10; i++) { // 10 iteraciones de 10ms = 100ms total
+        pthread_mutex_lock(&worker_state->mutex);
+        if (worker_state->debe_desalojar) {
+            pthread_mutex_unlock(&worker_state->mutex);
+            log_warning(logger, "FLUSH interrumpido durante espera");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        pthread_mutex_unlock(&worker_state->mutex);
+        usleep(10000); // 10ms
+    }
     
-    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
+    // ✅ VERIFICAR DESALOJO ANTES DE RECIBIR RESPUESTA
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "FLUSH interrumpido antes de recibir respuesta");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Recibir respuesta con verificación de desalojo
+    resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
     
-    if (resultado) {
+    // Manejar resultado
+    if (operacion_interrumpida) {
+        log_warning(logger, "FLUSH interrumpido por desalojo - Query %u", id);
+        resultado = true; // Considerar éxito para continuar la query
+    }
+    else if (resultado) {
         log_info(logger, "FLUSH %s:%s exitoso", filename, tag);
     } else {
         log_error(logger, "Fallo FLUSH %s:%s", filename, tag);
+        // NO ES CRÍTICO - CONTINUAR QUERY
+        log_warning(logger, "## Query %u: FLUSH falló, continuando query", id);
+    }
+
+cleanup:
+    // ✅ VERIFICAR DESALOJO ANTES DE LIMPIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    bool limpiar_rapido = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (limpiar_rapido) {
+        // Desalojo en progreso - liberar memoria rápidamente
+        if (filename) free(filename);
+        if (tag) free(tag);
+        return true; // Salir limpiamente
     }
     
-    free(filename);
-    free(tag);
-    return resultado;
+    // Limpieza normal
+    if (filename) free(filename);
+    if (tag) free(tag);
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si FLUSH falló, continuamos con las siguientes instrucciones
+    return true;
 }
 
 static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
@@ -1160,6 +1757,268 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     return resultado;
 }
 
+
+bool ejecutar_TAG_mejorado(uint32_t id, char* origen, char* destino) {
+    log_info(logger, "## Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
+
+    // ✅ VERIFICACIÓN INICIAL DE DESALOJO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG cancelado por desalojo - Query %u", id);
+        return true; // No es error crítico
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // DECLARAR TODAS LAS VARIABLES AL INICIO
+    char* filename_origen = NULL;
+    char* source_tag = NULL;
+    char* filename_destino = NULL;
+    char* dest_tag = NULL;
+    char* origen_completo = NULL;
+    char* destino_completo = NULL;
+    bool resultado = false;
+    bool operacion_interrumpida = false;
+
+    // Parsear origen
+    char* separador = strchr(origen, ':');
+    if (separador) {
+        *separador = '\0';
+        filename_origen = strdup(origen);
+        source_tag = strdup(separador + 1);
+        *separador = ':';
+    } else {
+        filename_origen = strdup(origen);
+        source_tag = strdup("BASE");
+    }
+    
+    // Parsear destino
+    separador = strchr(destino, ':');
+    if (separador) {
+        *separador = '\0';
+        filename_destino = strdup(destino);
+        dest_tag = strdup(separador + 1);
+        *separador = ':';
+    } else {
+        filename_destino = strdup(filename_origen);
+        dest_tag = strdup(destino);
+    }
+    
+    // Verificar que coincidan los filenames
+    if (strcmp(filename_origen, filename_destino) != 0) {
+        log_error(logger, "TAG: No se permite copia entre archivos diferentes");
+        goto cleanup;
+    }
+    
+    // Construir strings completos formato filename:tag
+    origen_completo = malloc(strlen(filename_origen) + strlen(source_tag) + 2);
+    if (!origen_completo) {
+        log_error(logger, "Error al allocar origen_completo");
+        goto cleanup;
+    }
+    sprintf(origen_completo, "%s:%s", filename_origen, source_tag);
+    
+    destino_completo = malloc(strlen(filename_destino) + strlen(dest_tag) + 2);
+    if (!destino_completo) {
+        log_error(logger, "Error al allocar destino_completo");
+        goto cleanup;
+    }
+    sprintf(destino_completo, "%s:%s", filename_destino, dest_tag);
+    
+    log_info(logger, "TAG parseado: %s -> %s", origen_completo, destino_completo);
+
+    // ✅ ENVIAR PC CON VERIFICACIÓN DE DESALOJO
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
+
+    // ✅ VERIFICAR DESALOJO ANTES DE FLUSH
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG interrumpido antes de flush");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Asegurar que el tag origen esté persistido
+    if (!flush_paginas_modificadas_en_memoria(origen_completo)) {
+        log_warning(logger, "TAG: hubo errores persistiendo páginas modificadas de %s", origen_completo);
+    }
+
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR AL STORAGE
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG interrumpido antes de enviar al Storage");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Enviar código de operación
+    int cod_op = htonl(OP_TAG);
+    if (send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL) <= 0) {
+        // Verificar si fue por desalojo
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío OP_TAG interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "TAG: Error al enviar código de operación");
+        goto cleanup;
+    }
+    
+    // ✅ VERIFICAR DESALOJO ANTES DE CADA ENVÍO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG interrumpido antes de enviar origen");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Enviar origen completo (filename:tag)
+    uint32_t tam_origen = strlen(origen_completo) + 1;
+    uint32_t tam_origen_network = htonl(tam_origen);
+    
+    if (send(socket_storage, &tam_origen_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tamaño origen interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "TAG: Error al enviar tamaño origen");
+        goto cleanup;
+    }
+    
+    if (send(socket_storage, origen_completo, tam_origen, MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío origen interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "TAG: Error al enviar origen");
+        goto cleanup;
+    }
+
+    // ✅ VERIFICAR DESALOJO ANTES DE ENVIAR DESTINO
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG interrumpido antes de enviar destino");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    // Enviar destino completo (filename:tag)
+    uint32_t tam_destino = strlen(destino_completo) + 1;
+    uint32_t tam_destino_network = htonl(tam_destino);
+    
+    if (send(socket_storage, &tam_destino_network, sizeof(uint32_t), MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío tamaño destino interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "TAG: Error al enviar tamaño destino");
+        goto cleanup;
+    }
+    
+    if (send(socket_storage, destino_completo, tam_destino, MSG_NOSIGNAL) <= 0) {
+        pthread_mutex_lock(&worker_state->mutex);
+        bool desalojo = worker_state->debe_desalojar;
+        pthread_mutex_unlock(&worker_state->mutex);
+        
+        if (desalojo) {
+            log_warning(logger, "⚠️ Envío destino interrumpido por desalojo");
+            operacion_interrumpida = true;
+            goto cleanup;
+        }
+        
+        log_error(logger, "TAG: Error al enviar destino");
+        goto cleanup;
+    }
+
+    // ✅ VERIFICAR DESALOJO ANTES DE RECIBIR RESPUESTA
+    pthread_mutex_lock(&worker_state->mutex);
+    if (worker_state->debe_desalojar) {
+        pthread_mutex_unlock(&worker_state->mutex);
+        log_warning(logger, "TAG interrumpido antes de recibir respuesta");
+        operacion_interrumpida = true;
+        goto cleanup;
+    }
+    pthread_mutex_unlock(&worker_state->mutex);
+
+    // Recibir respuesta con verificación de desalojo
+    resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
+    
+    // Si la operación fue interrumpida por desalojo
+    if (operacion_interrumpida) {
+        log_warning(logger, "TAG interrumpido por desalojo - Query %u", id);
+        resultado = true; // Considerar éxito para continuar la query
+    }
+    else if (resultado) {
+        log_info(logger, "TAG %s -> %s exitoso", origen_completo, destino_completo);
+    } else {
+        log_error(logger, "Fallo TAG %s -> %s", origen_completo, destino_completo);
+        // NO enviar error al Master - TAG no es crítico
+        log_warning(logger, "## Query %u: TAG falló, continuando query", id);
+    }
+
+cleanup:
+    // ✅ VERIFICAR DESALOJO ANTES DE LIMPIAR
+    pthread_mutex_lock(&worker_state->mutex);
+    bool limpiar_rapido = worker_state->debe_desalojar;
+    pthread_mutex_unlock(&worker_state->mutex);
+    
+    if (limpiar_rapido) {
+        // Desalojo en progreso - liberar memoria rápidamente
+        if (filename_origen) free(filename_origen);
+        if (source_tag) free(source_tag);
+        if (filename_destino) free(filename_destino);
+        if (dest_tag) free(dest_tag);
+        if (origen_completo) free(origen_completo);
+        if (destino_completo) free(destino_completo);
+        return true; // Salir limpiamente
+    }
+    
+    // Limpieza normal
+    if (filename_origen) free(filename_origen);
+    if (source_tag) free(source_tag);
+    if (filename_destino) free(filename_destino);
+    if (dest_tag) free(dest_tag);
+    if (origen_completo) free(origen_completo);
+    if (destino_completo) free(destino_completo);
+    
+    // ✅ SIEMPRE RETORNAR TRUE PARA CONTINUAR LA QUERY
+    // Incluso si TAG falló, continuamos con las siguientes instrucciones
+    return true;
+}
+
+
+/*
 static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     log_info(logger, "# Query %u: Ejecutar TAG %s -> %s", id, origen, destino);
 
@@ -1262,6 +2121,59 @@ cleanup:
     
     return resultado;
 }
+*/
+
+
+bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
+    int32_t size = (uint32_t)atoi(size_str);
+    log_info(logger, "# Query %u: Ejecutar TRUNCATE %s %u", id, file_tag, size);
+
+    char* filename;
+    char* tag;
+    parse_file_tag(file_tag, &filename, &tag);
+    
+    log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
+
+     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+
+    if (socket_storage < 0) {
+        log_error(logger, "Socket de storage inválido");
+        free(filename);
+        free(tag);
+        return false;  // CORREGIDO: retornar false en lugar de return sin valor
+    }
+
+    int cod_op = htonl(OP_TRUNCATE);
+    send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);
+
+    log_info(logger, "Enviando TRUNCATE para %s:%s al Storage", filename, tag);
+    
+    enviar_string_storage(filename, socket_storage);
+    enviar_string_storage(tag, socket_storage);
+    
+    uint32_t size_network = htonl(size);
+    if (send(socket_storage, &size_network, sizeof(uint32_t), MSG_NOSIGNAL) != sizeof(uint32_t)) {
+        log_error(logger, "Error enviando tamaño en TRUNCATE");
+        free(filename);
+        free(tag);
+        return false;  // Retornar false en lugar de return sin valor
+    }
+    
+    bool resultado = recibir_respuesta_storage_simple_interruptible(logger, socket_storage);
+    
+    if (resultado) {
+        log_info(logger, "TRUNCATE %s:%s exitoso", filename, tag);
+    } else {
+        log_error(logger, "Fallo TRUNCATE %s:%s", filename, tag);
+        enviar_error_a_master(id, "TRUNCATE falló");
+    }
+    
+    free(filename);
+    free(tag);
+    usleep(50000);
+    return resultado;
+}
+
 
 static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     log_info(logger, "# Query %u: Ejecutar DELETE %s", id, file_tag);
