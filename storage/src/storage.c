@@ -513,7 +513,7 @@ void* atender_worker_storage(void* args) {
     }
     
     bool conexion_activa = true;
-    uint32_t current_query_id = 0; 
+    uint32_t current_query_id = 0;
     
     while (conexion_activa && worker->conectado) {
         int cod_op_network;

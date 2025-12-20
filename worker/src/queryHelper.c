@@ -20,7 +20,7 @@ t_query_instruccion instruccion_from_string(const char* str);
 static bool flush_paginas_modificadas_en_memoria(const char* file_tag);
 
 uint32_t current_pc = 0;
-uint32_t current_query_id = 0;
+uint32_t current_query_id = 1;
 
 // FUNCIONES AUXILIARES
 
@@ -279,7 +279,7 @@ static bool ejecutar_READ_mejorado(uint32_t id, char* file_tag,
     }
     pthread_mutex_unlock(&worker_state->mutex);
 
-    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     // Calcular bloques
     uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
@@ -574,7 +574,7 @@ static bool ejecutar_CREATE(uint32_t id, char* file_tag) {
     log_info(logger, "CREATE parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC ANTES DE LA OPERACIÓN
-     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     // Enviar código de operación
     int cod_op = htonl(OP_CREATE);
@@ -620,7 +620,7 @@ static bool ejecutar_TRUNCATE(uint32_t id, char* file_tag, char* size_str) {
     
     log_info(logger, "TRUNCATE parseado: filename='%s', tag='%s', size=%u", filename, tag, size);
 
-     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     if (socket_storage < 0) {
         log_error(logger, "Socket de storage inválido");
@@ -674,7 +674,7 @@ static bool ejecutar_WRITE(uint32_t id, char* file_tag, char* direccion_str, cha
     parse_file_tag(file_tag, &filename, &tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
     uint32_t pagina_actual  = offset / memoria->tam_pagina;
     uint32_t offset_pag     = offset % memoria->tam_pagina;
 
@@ -801,7 +801,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
         return false; // Error crítico
     }
 
-    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
     usleep(50000);
     log_info(logger, "# Query %u: Ejecutar READ %s dir=%u size=%u (BLOCK_SIZE=%u)", 
              id, file_tag, direccion, size_solicitado, WORKER_BLOCK_SIZE);
@@ -847,7 +847,7 @@ static bool ejecutar_READ(uint32_t id, char* file_tag, char* direccion_str, char
 
     log_warning(logger, "READ no pudo realizarse en Memoria Interna → fallback a Storage");    
 
-    enviar_pc_a_storage(current_pc, socket_storage);
+    enviar_pc_a_storage(worker_state_get_pc(), socket_storage);
 
     // CALCULAR BLOQUES CON BLOCK_SIZE=16
     uint32_t bloque_inicial = direccion / WORKER_BLOCK_SIZE;
@@ -1080,7 +1080,7 @@ static bool ejecutar_FLUSH(uint32_t id, char* file_tag) {
     log_info(logger, "FLUSH parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     // FLUSH EN MEMORIA INTERNA: ENVIAR PÁGINAS MODIFICADAS A STORAGE
     (void)flush_paginas_modificadas_en_memoria(file_tag);
@@ -1125,7 +1125,7 @@ static bool ejecutar_COMMIT(uint32_t id, char* file_tag) {
     log_info(logger, "COMMIT parseado: filename='%s', tag='%s'", filename, tag);
 
     // ENVIAR PC
-    enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+    enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     // Asegurar persistencia de páginas modificadas antes del COMMIT
     if (!flush_paginas_modificadas_en_memoria(file_tag)) {
@@ -1211,7 +1211,7 @@ static bool ejecutar_TAG(uint32_t id, char* origen, char* destino) {
     
     log_info(logger, "TAG parseado: %s -> %s", origen_completo, destino_completo);
 
-     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     // Asegurar que el tag origen esté persistido antes de pedirle al Storage que lo copie
     if (!flush_paginas_modificadas_en_memoria(origen_completo)) {
@@ -1275,7 +1275,7 @@ static bool ejecutar_DELETE(uint32_t id, char* file_tag) {
     
     log_info(logger, "DELETE parseado: filename='%s', tag='%s'", filename, tag);
 
-     enviar_pc_a_storage_interruptible(current_pc, socket_storage);
+     enviar_pc_a_storage_interruptible(worker_state_get_pc(), socket_storage);
 
     int cod_op = htonl(OP_DELETE);
     send(socket_storage, &cod_op, sizeof(int), MSG_NOSIGNAL);

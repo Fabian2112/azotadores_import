@@ -206,6 +206,31 @@ void enviar_contexto_desalojo_a_master(uint32_t pc) {
     }
 }
 
+void cancelar_query(void) {
+    // Esta función se ejecuta CON EL MUTEX BLOQUEADO por la función llamadora
+    // (thread_escuchar_master en el manejador DESALOJAR_QUERY)
+    
+    if (!worker_state->ejecutando_query) {
+        log_warning(logger, "  No hay query en ejecución para cancelar");
+        return;
+    }
+    
+    uint32_t query_id = worker_state->query_actual_id;
+    uint32_t pc_cancelada = worker_state->current_pc;
+    
+    log_warning(logger, "🚫 CANCELANDO Query %u (PC actual=%u)", query_id, pc_cancelada);
+    
+    // Marcar la query para cancelación
+    // Estos flags detendrán:
+    // 1. El hilo de ejecución (verificará debe_desalojar)
+    // 2. Los envíos al Master (debe_desalojar y cancelar_envios)
+    worker_state->debe_desalojar = true;           // Señal para el hilo de ejecución
+    worker_state->cancelar_envios = true;          // Bloquear envíos de resultados
+    worker_state->desalojo_en_progreso = true;    // Estado de desalojo en curso
+    
+    log_info(logger, "  ✓ Query marcada para cancelación (debe_desalojar=true, cancelar_envios=true)");
+}
+
 // HILO DE ESCUCHA DEL MASTER (NO BLOQUEANTE)
 void* thread_escuchar_master(void* arg) {
     log_info(logger, "  Hilo de escucha del Master iniciado");
@@ -255,6 +280,14 @@ void* thread_escuchar_master(void* arg) {
                 log_info(logger, "Query ID: %u | PC inicial: %u | Path: %s", 
                          query_id, pc_inicial, path);
 
+                // Si venimos de un desalojo, limpiar los flags que bloquean envíos
+                pthread_mutex_lock(&worker_state->mutex);
+                worker_state->master_esperando_contexto = false;
+                worker_state->desalojo_en_progreso = false;
+                worker_state->debe_desalojar = false;
+                worker_state->cancelar_envios = false;
+                pthread_mutex_unlock(&worker_state->mutex);
+
                 // Crear tarea para el hilo de ejecución
                 t_query_task* task = malloc(sizeof(t_query_task));
                 task->query_id = query_id;
@@ -281,45 +314,35 @@ void* thread_escuchar_master(void* arg) {
                 
                 pthread_mutex_lock(&worker_state->mutex);
                 
+                // 1. CANCELAR la query (marca los flags para detener ejecución y envíos)
+                cancelar_query();
+                
                 if (!worker_state->ejecutando_query) {
-                    log_warning(logger, "No hay query en ejecución");
+                    log_warning(logger, "  No hay query en ejecución para desalojar");
                     pthread_mutex_unlock(&worker_state->mutex);
                     enviar_contexto_desalojo_a_master(0);
                     break;
                 }
 
-                uint32_t query_id = worker_state->query_actual_id;
-                uint32_t pc_actual = worker_state->current_pc;
-                
-                log_info(logger, "📌 Query: %u | PC: %u", query_id, pc_actual);
-                
-                //   SOLUCIÓN: NO ESPERAR - Enviar PC inmediatamente
-                // Marcar que hay un desalojo en progreso y bloquear envíos
-                worker_state->debe_desalojar = true;
-                worker_state->desalojo_en_progreso = true;
-                worker_state->cancelar_envios = true;
-                
-                // Tomar snapshot del PC actual
+                // 2. CAPTURAR PC actual
                 uint32_t pc_snapshot = worker_state->current_pc;
                 
                 pthread_mutex_unlock(&worker_state->mutex);
                 
-                //   ENVIAR INMEDIATAMENTE SIN ESPERAR
-                log_info(logger, "📤 Enviando CONTEXTO inmediato - PC=%u", pc_snapshot);
+                // 3. ENVIAR CONTEXTO al Master (después de cancelar)
+                log_info(logger, "📤 Enviando CONTEXTO de desalojo - PC=%u", pc_snapshot);
                 enviar_contexto_desalojo_a_master(pc_snapshot);
 
-                // Contexto enviado: permitir envíos futuros (el desalojo sigue marcado hasta que
-                // el hilo de ejecución confirme el paro). Limpiar solo el flag de bloqueo
-                // de envíos para evitar quedarse permanentemente bloqueado.
+                // 4. MARCAR que Master está esperando contexto (bloquea nuevos envíos de resultados)
                 pthread_mutex_lock(&worker_state->mutex);
-                worker_state->cancelar_envios = false;
+                worker_state->master_esperando_contexto = true;
                 pthread_mutex_unlock(&worker_state->mutex);
 
                 log_warning(logger, "═══════════════════════════════════════════════");
-                log_info(logger, "  Worker listo para recibir nueva query");
+                log_info(logger, "  ✓ Contexto enviado - Worker esperando nueva query");
+                log_info(logger, "  ✓ Flags: debe_desalojar=true, cancelar_envios=true");
+                log_info(logger, "  ✓ El thread de ejecución se detendrá automáticamente");
                 
-                // El thread de ejecución se detendrá cuando detecte la señal
-                // No necesitamos esperar aquí
                 break;
             }
             
@@ -549,6 +572,7 @@ void ejecutar_query_interruptible(t_query_task* task) {
     log_info(logger, "═══════════════════════════════════════════════");
 }
 
+
 // INICIALIZACION
 void iniciar_worker(char* config_path, char* log_path, char* worker_id) {
     // Primero inicializar el logger
@@ -694,6 +718,7 @@ void iniciar_memoria(){
 
     memory_init(tam_memoria, tam_pagina, retardo, algoritmo);
 }
+
 
 // Conectar y pedir block size al Storage
 int conectar_storage(void) {
@@ -874,138 +899,6 @@ int handshake_master_enviar_id(void) {
     }
 }
 
-
-// Ejecutar Query
-void ejecutar_query(t_query* q) {
-    char fullpath[PATH_MAX];
-    bool end_encontrado = false;
-
-    //   GUARDAR ESTADO EN worker_state (thread-safe)
-    pthread_mutex_lock(&worker_state->mutex);
-    worker_state->ejecutando_query = true;
-    worker_state->query_actual_id = q->id;
-    worker_state->current_pc = q->pc;
-    worker_state->debe_desalojar = false;
-    pthread_mutex_unlock(&worker_state->mutex);
-    
-    // También actualizar variables globales legacy
-    query_actual_id = q->id;
-    current_pc = q->pc;
-
-    log_info(logger, "DEBUG: Estado guardado - query_actual_id=%d, current_pc=%u", 
-             query_actual_id, current_pc);
-    
-    // DEBUG: Mostrar información
-    log_info(logger, "DEBUG ejecutar_query:");
-    log_info(logger, "  - Path recibido del master: '%s'", q->path);
-    
-    // Siempre usar el path recibido del master tal cual
-    // El master ya sabe dónde están los archivos de prueba
-    snprintf(fullpath, sizeof(fullpath), "%s", q->path);
-    
-    log_info(logger, "  - Path intentado: '%s'", fullpath);
-    
-    FILE* file = fopen(fullpath, "r");
-    if (!file) {
-        log_error(logger, "No se pudo abrir la query: %s", fullpath);
-        enviar_error_a_master(q->id, "No se pudo abrir archivo de query");
-        
-        // Limpiar estado
-        pthread_mutex_lock(&worker_state->mutex);
-        worker_state->ejecutando_query = false;
-        pthread_mutex_unlock(&worker_state->mutex);
-        return;
-    }
-
-    char* line = NULL;
-    size_t len = 0;
-    uint32_t pc = q->pc;
-    bool query_exitosa = true;
-
-    enviar_notificacion_lectura_master(q->id);
-
-    log_info(logger, "# Query %u: Iniciando ejecución desde PC=%u", q->id, pc);
-
-    while (getline(&line, &len, file) != -1) {
-        line[strcspn(line, "\n")] = '\0';
-        
-        if (strlen(line) == 0 || line[0] == '#') continue;
-        
-        log_info(logger, "## Query %u: FETCH - Program Counter: %u - %s", q->id, pc, line);
-        
-        if (pc >= q->pc) {
-            //   ACTUALIZAR current_pc EN worker_state
-            pthread_mutex_lock(&worker_state->mutex);
-            worker_state->current_pc = pc;
-            pthread_mutex_unlock(&worker_state->mutex);
-            current_pc = pc; // Legacy
-            
-            //   VERIFICAR SEÑAL DE DESALOJO ANTES DE EJECUTAR
-            pthread_mutex_lock(&worker_state->mutex);
-            bool debe_desalojar = worker_state->debe_desalojar;
-            pthread_mutex_unlock(&worker_state->mutex);
-            
-            if (debe_desalojar) {
-                log_warning(logger, "  Desalojo detectado en PC=%u", pc);
-                free(line);
-                fclose(file);
-                return; // Salir sin ejecutar más instrucciones
-            }
-            
-            if (!ejecutar_instruccion(q->id, line, pc)) {
-                log_error(logger, "## Query %u: Error crítico en instrucción, abortando ejecución", q->id);
-                query_exitosa = false;
-                break;
-            }
-            
-            log_info(logger, "## Query %u: - Instrucción realizada: %s", q->id, line);
-
-            // Actualizar PC para siguiente instrucción
-            pthread_mutex_lock(&worker_state->mutex);
-            worker_state->current_pc = pc + 1;
-            pthread_mutex_unlock(&worker_state->mutex);
-            current_pc = pc + 1; // Legacy
-
-            // Si se ejecutó END, no seguir leyendo el archivo
-            if (strcmp(line, "END") == 0) {
-                end_encontrado = true;
-                break;
-            }
-                
-        }
-        
-        pc++;
-    }
-
-    free(line);
-    fclose(file);
-
-    if (query_exitosa) {
-        log_info(logger, "## Query %u: Finalizada exitosamente.", q->id);
-        // Enviar END solo si el archivo no lo contenía
-        if (!end_encontrado) {
-            ejecutar_END(q->id);
-        }
-    } else {
-        log_error(logger, "## Query %u: Finalizada con errores críticos.", q->id);
-        // Ya se envió el error durante la ejecución
-    }
-    
-    //   RESETEAR ESTADO AL FINALIZAR
-    pthread_mutex_lock(&worker_state->mutex);
-    if (worker_state->query_actual_id == q->id) {
-        worker_state->ejecutando_query = false;
-        worker_state->query_actual_id = 0;
-        worker_state->current_pc = 0;
-    }
-    pthread_mutex_unlock(&worker_state->mutex);
-    
-    // Legacy
-    query_actual_id = -1;
-    current_pc = 0;
-}
-
-
 void worker_cancelar_mensajes_pendientes(void) {
     pthread_mutex_lock(&worker_state->mutex);
     
@@ -1045,149 +938,6 @@ void worker_cancelar_mensajes_pendientes(void) {
     log_warning(logger, "═══════════════════════════════════════════════");
     
     pthread_mutex_unlock(&worker_state->mutex);
-}
-
-// Placeholder: bucle para recibir mensajes del Master
-void bucle_escuchar_master(void) {
-    log_info(logger, "Entrando al loop de escucha del Master...");
-    
-    while (1) {
-        log_info(logger, "Esperando operación del Master...");
-        op_code cod = recibir_operacion(logger, socket_master);
-        if (cod == -1) {
-            log_warning(logger, "Se perdió la conexión con Master");
-            break;
-        }
-
-        log_info(logger, "Operación recibida del Master: %d", cod);
-
-        switch (cod) {
-            case EJECUTAR_QUERY: {  // Cambiar de ASSIGN_QUERY a EJECUTAR_QUERY
-                log_info(logger, "Recibida orden EJECUTAR_QUERY");
-
-                // Recibir el paquete con los campos serializados (query_id, pc, tam_path, path)
-                t_list* elementos = recibir_paquete(logger, socket_master);
-                if (elementos == NULL) {
-                    log_error(logger, "Error al recibir paquete EJECUTAR_QUERY");
-                    break;
-                }
-
-                // Esperamos 4 elementos: int id, int pc, int tam_path, char[path]
-                if (list_size(elementos) < 3) {
-                    log_error(logger, "Paquete EJECUTAR_QUERY incompleto");
-                    list_destroy_and_destroy_elements(elementos, free);
-                    break;
-                }
-
-                t_query query;
-
-                // Elemento 0: query id
-                void* el0 = list_get(elementos, 0);
-                memcpy(&query.id, el0, sizeof(int));
-
-                // Elemento 1: pc
-                void* el1 = list_get(elementos, 1);
-                memcpy(&query.pc, el1, sizeof(int));
-
-                // Elemento 2: puede ser tam_path o directamente el path (depende de cómo se serializó)
-                // En nuestro Master serializamos tam_path (uint32_t) y luego el path como elemento separado.
-                char* path_str = NULL;
-                if (list_size(elementos) >= 4) {
-                    // elemento 2 = tam_path, elemento 3 = path
-                    void* el2 = list_get(elementos, 2);
-                    uint32_t tam_path = 0;
-                    memcpy(&tam_path, el2, sizeof(uint32_t));
-                    void* el3 = list_get(elementos, 3);
-                    path_str = strdup((char*)el3);
-                } else {
-                    // Si no hay elemento de tam_path, tomar directamente el tercer elemento como string
-                    void* el2 = list_get(elementos, 2);
-                    path_str = strdup((char*)el2);
-                }
-
-                query.path = path_str;
-
-                log_info(logger, "Query ID recibido: %u", query.id);
-                log_info(logger, "PC recibido: %u", query.pc);
-                log_info(logger, "Path recibido: %s", query.path);
-
-                log_info(logger, "## Query %u: Se recibe la Query. El path de operaciones es: %s", 
-                         query.id, query.path);
-
-                // Ejecutar la query
-                ejecutar_query(&query);
-
-                free(query.path);
-
-                // Liberar elementos
-                list_destroy_and_destroy_elements(elementos, free);
-                break;
-            }
-
-            case DESALOJAR_QUERY: {
-                log_info(logger, "═══════════════════════════════════════════════");
-                log_info(logger, "RECIBIDO DESALOJAR_QUERY del Master");
-                
-                worker_cancelar_mensajes_pendientes();
-
-                //   USAR worker_state en lugar de variables globales directas
-                pthread_mutex_lock(&worker_state->mutex);
-
-                if (!worker_state->ejecutando_query) {
-                    log_warning(logger, "No hay query en ejecución para desalojar");
-                    pthread_mutex_unlock(&worker_state->mutex);
-                    
-                    int pc_cero = 0;
-                    send(socket_master, &pc_cero, sizeof(int), 0);
-                    break;
-                }
-                
-                uint32_t pc_actual = worker_state->current_pc;
-                uint32_t query_id = worker_state->query_actual_id;
-                
-                log_info(logger, "Query actual: %u, PC actual: %u", query_id, pc_actual);
-                log_info(logger, "## Query %u: Desalojada por pedido del Master", query_id);
-                
-                // Señalar desalojo
-                worker_state->debe_desalojar = true;
-                
-                op_code cod_op = CONTEXTO_DESALOJO;
-                send(socket_master, &cod_op, sizeof(op_code), MSG_NOSIGNAL);
-
-                pthread_mutex_unlock(&worker_state->mutex);
-                
-                //   ENVIAR PC AL MASTER (corregir tipo a uint32_t)
-                ssize_t bytes_enviados = send(socket_master, &pc_actual, sizeof(uint32_t), 0);
-                
-                if (bytes_enviados <= 0) {
-                    log_error(logger, "Error al enviar PC al Master: %s", strerror(errno));
-                } else {
-                    log_info(logger, "✓ PC enviado al Master: %u", pc_actual);
-                }
-                
-                // Limpiar estado
-                pthread_mutex_lock(&worker_state->mutex);
-                worker_state->ejecutando_query = false;
-                worker_state->query_actual_id = 0;
-                worker_state->current_pc = 0;
-                worker_state->debe_desalojar = false;
-                pthread_mutex_unlock(&worker_state->mutex);
-                
-                // Actualizar variables globales legacy
-                current_pc = 0;
-                query_actual_id = -1;
-                
-                log_info(logger, "  Worker liberado y listo para nueva query");
-                log_info(logger, "═══════════════════════════════════════════════");
-                
-                break;
-            }
-
-            default:
-                log_warning(logger, "Cod_op no reconocido desde Master: %d", cod);
-                break;
-        }
-    }
 }
 
 

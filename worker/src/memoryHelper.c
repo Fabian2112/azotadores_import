@@ -409,8 +409,10 @@ static uint32_t obtener_marco_libre_o_reemplazar(const char* nuevo_file_tag, uin
 }
 
 
-
 void memory_cargar_pagina(const char* file_tag, uint32_t nro_pagina, t_buffer* buffer) {
+
+    log_info(logger, "ingresando a memory_cargar_pagina");
+
     if (!memoria) {
         log_error(logger, "Memoria no inicializada");
         return;

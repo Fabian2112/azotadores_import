@@ -52,9 +52,13 @@ typedef struct {
     // Sincronización para desalojo
     pthread_mutex_t mutex_desalojo;
     pthread_mutex_t mutex_socket;
+    pthread_mutex_t mutex_estado;
     pthread_cond_t cond_desalojo;
+    pthread_t hilo_procesador;
     bool contexto_pendiente;
     uint32_t pc_recuperado;
+    uint32_t pc_desalojo;
+    bool contexto_recibido;
     bool esperando_contexto;
     bool pausar_lectura_socket;
     bool esperando_contexto_desalojo;
@@ -113,6 +117,7 @@ void iniciar_servidor_master(void);
 
 void* atender_query_control(void* args);
 void* atender_worker(void* args);
+void* atender_worker_mejorado(void* args);
 void* proceso_aging_individual(void* args);
 void* proceso_planificador(void* args);
 
@@ -164,6 +169,10 @@ void procesar_finalizacion_worker(t_worker* worker);
 void procesar_error_worker(t_worker* worker);
 void manejar_desconexion_worker_inmediata(t_worker* worker);
 t_worker* buscar_worker_libre_unsafe(void);
+void destruir_worker_mejorado(t_worker* worker);
+void worker_liberar(t_worker* worker);
+void notificar_contexto_recibido(t_worker* worker, uint32_t pc);
+int desalojar_worker_seguro(t_worker* worker, const char* motivo);
 
 // ==================== COMUNICACIÓN ====================
 
