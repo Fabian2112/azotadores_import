@@ -1236,7 +1236,7 @@ void manejar_desconexion_worker_inmediata(t_worker* worker) {
 // ==================== COMUNICACIÓN ====================
 
 void enviar_query_a_ejecutar(t_worker* worker, t_query* query) {
-    log_info(logger, "📤 ENVIANDO Query %d AL Worker %d", query->query_id, worker->worker_id);
+    log_info(logger, "ENVIANDO Query %d AL Worker %d", query->query_id, worker->worker_id);
     log_info(logger, "   Estado antes: query->worker_asignado = %d", query->worker_asignado);
 
     t_paquete* paquete = crear_paquete(EJECUTAR_QUERY, logger);

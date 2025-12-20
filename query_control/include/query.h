@@ -28,6 +28,7 @@ void procesar_mensaje_master(t_query_info* query_info, op_code cod_op);
 void liberar_recursos(t_query_info* query_info, t_config_query* config);
 void destruir_config_query(t_config_query* config);
 void* escuchar_respuestas_master(void* args);
+void mostrar_ayuda(void);
 void enviar_nueva_query(char* archivo, int prioridad);
 
 #endif // QUERY_H_

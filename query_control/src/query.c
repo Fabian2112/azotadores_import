@@ -9,6 +9,65 @@ pthread_t hilo_escucha;
 bool sistema_activo = true;
 int contador_queries = 0;
 
+// ==================== BÚSQUEDA UNIFICADA DE ARCHIVOS ====================
+char* buscar_archivo_query(const char* nombre_archivo) {
+    if (!nombre_archivo) return NULL;
+    
+    log_info(logger, "Buscando archivo: '%s'", nombre_archivo);
+    
+    // Construir rutas dinámicamente
+    char ruta_1[512], ruta_2[512], ruta_3[512], ruta_4[512], ruta_5[512];
+    
+    snprintf(ruta_1, sizeof(ruta_1), "../utils/pruebas/%s", nombre_archivo);
+    snprintf(ruta_2, sizeof(ruta_2), "../../utils/pruebas/%s", nombre_archivo);
+    snprintf(ruta_3, sizeof(ruta_3), "../../../utils/pruebas/%s", nombre_archivo);
+    snprintf(ruta_4, sizeof(ruta_4), "utils/pruebas/%s", nombre_archivo);
+    snprintf(ruta_5, sizeof(ruta_5), "../%s", nombre_archivo);
+    
+    char* ubicaciones[] = {
+        (char*)nombre_archivo,  // Ruta original (puede ser ruta completa)
+        ruta_1,                 // Desde bin/ hacia utils/pruebas/
+        ruta_2,                 // Desde query_control/ hacia utils/pruebas/
+        ruta_3,                 // Desde tp-2025-2c-azotadores/
+        ruta_4,                 // Ruta relativa desde raíz
+        ruta_5,                 // Un nivel arriba desde bin/
+        NULL
+    };
+    
+    // Buscar en cada ubicación
+    for (int i = 0; ubicaciones[i] != NULL; i++) {
+        FILE* test = fopen(ubicaciones[i], "r");
+        if (test != NULL) {
+            fclose(test);
+            
+            // ✅ CONVERTIR A RUTA ABSOLUTA
+            char ruta_absoluta[PATH_MAX];
+            if (realpath(ubicaciones[i], ruta_absoluta) == NULL) {
+                log_error(logger, "Error al resolver ruta absoluta: %s", strerror(errno));
+                continue;
+            }
+            
+            log_info(logger, "✓ Archivo encontrado en: %s", ubicaciones[i]);
+            log_info(logger, "✓ Ruta absoluta: %s", ruta_absoluta);
+            
+            return strdup(ruta_absoluta);
+        }
+        log_debug(logger, "  ✗ No encontrado en: %s", ubicaciones[i]);
+    }
+    
+    // No encontrado
+    log_error(logger, "No se encontró el archivo '%s' en ninguna ubicación", nombre_archivo);
+    printf("Error: No se puede abrir el archivo '%s'\n", nombre_archivo);
+    printf("Se buscó en las siguientes ubicaciones:\n");
+    for (int i = 0; ubicaciones[i] != NULL; i++) {
+        printf("  - %s\n", ubicaciones[i]);
+    }
+    
+    return NULL;
+}
+
+// ==================== ENVÍO DE QUERIES ====================
+
 void enviar_nueva_query(char* archivo, int prioridad) {
     log_info(logger, "## Solicitud de ejecución de Query: %s, prioridad: %d",
              archivo, prioridad);
@@ -45,12 +104,10 @@ void enviar_nueva_query(char* archivo, int prioridad) {
     }
     log_info(logger, "Prioridad enviada: %d", prioridad);
 
-    // INCREMENTAR CONTADOR DE QUERIES ENVIADAS
     contador_queries++;
     
     log_info(logger, "## Query enviada correctamente al Master");
     
-    // MOSTRAR MENSAJE CON CONTADOR
     printf("\n");
     printf("════════════════════════════════════════════════\n");
     printf("          QUERY ENVIADA EXITOSAMENTE            \n");
@@ -61,6 +118,202 @@ void enviar_nueva_query(char* archivo, int prioridad) {
     printf(" Total de queries enviadas: %-19d \n", contador_queries);
     printf("════════════════════════════════════════════════\n");
     printf("\n");
+}
+
+// ==================== PROCESAMIENTO DE COMANDOS ====================
+
+void procesar_comando_query(char* comando) {
+    // Dividir el comando en archivo y prioridad
+    char* token = strtok(comando, " ");
+    if (token == NULL) {
+        printf("Error: Formato incorrecto. Use: QUERY <archivo> <prioridad>\n");
+        return;
+    }
+    
+    char* archivo = token;
+    token = strtok(NULL, " ");
+    
+    if (token == NULL) {
+        printf("Error: Falta la prioridad. Use: QUERY <archivo> <prioridad>\n");
+        return;
+    }
+    
+    int prioridad = atoi(token);
+    
+    if (prioridad < 0) {
+        printf("Error: La prioridad debe ser un número positivo\n");
+        return;
+    }
+    
+    // ✅ USAR LA FUNCIÓN DE BÚSQUEDA UNIFICADA
+    char* ruta_final = buscar_archivo_query(archivo);
+    
+    if (ruta_final == NULL) {
+        return;  // El error ya fue mostrado por buscar_archivo_query
+    }
+    
+    // Enviar la query con la ruta encontrada
+    enviar_nueva_query(ruta_final, prioridad);
+    
+    free(ruta_final);
+}
+
+// ==================== MAIN ====================
+
+int main(int argc, char* argv[]) {
+    saludar("query_control");
+    
+    // Validar argumentos mínimos
+    if (argc < 2) {
+        fprintf(stderr, "Uso: %s [archivo_config] [archivo_query] [prioridad]\n", argv[0]);
+        fprintf(stderr, "Uso interactivo: %s [archivo_config]\n", argv[0]);
+        fprintf(stderr, "Ejemplo: ./bin/query query.config AGING_1 4\n");
+        fprintf(stderr, "Ejemplo interactivo: ./bin/query ../query.config\n");
+        return EXIT_FAILURE;
+    }
+    
+    // Mostrar directorio actual para debug
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        printf("Directorio actual: %s\n", cwd);
+    }
+
+    // Cargar configuración
+    config_global = cargar_configuracion(argv[1]);
+    if (config_global == NULL) {
+        fprintf(stderr, "Error al cargar la configuración\n");
+        return EXIT_FAILURE;
+    }
+    
+    // Inicializar logger
+    logger = log_create("query.log", "Query_Control", true, 
+                        log_level_from_string(config_global->log_level));
+    
+    if (logger == NULL) {
+        fprintf(stderr, "Error al crear el logger\n");
+        destruir_config_query(config_global);
+        return EXIT_FAILURE;
+    }
+    
+    log_info(logger, "=== Iniciando Query Control ===");
+    
+    // Crear estructura de información de query
+    query_info_global = malloc(sizeof(t_query_info));
+    query_info_global->socket_master = -1;
+    
+    // Conectar con Master
+    conectar_con_master(query_info_global, config_global);
+    
+    if (query_info_global->socket_master == -1) {
+        log_error(logger, "No se pudo establecer conexión con Master");
+        liberar_recursos(query_info_global, config_global);
+        return EXIT_FAILURE;
+    }
+
+    log_info(logger, "Conexión con Master establecida correctamente");
+    
+    // Iniciar hilo para escuchar respuestas del Master
+    pthread_create(&hilo_escucha, NULL, escuchar_respuestas_master, query_info_global);
+    
+    // ✅ MODIFICACIÓN PRINCIPAL: Si se proporcionaron query y prioridad, buscar archivo primero
+    if (argc >= 4) {
+        char* nombre_archivo = argv[2];
+        int prioridad_inicial = atoi(argv[3]);
+        
+        log_info(logger, "Modo: Ejecución directa desde consola");
+        log_info(logger, "Archivo solicitado: %s", nombre_archivo);
+        log_info(logger, "Prioridad: %d", prioridad_inicial);
+        
+        printf("\n");
+        printf("════════════════════════════════════════════════\n");
+        printf("      EJECUCIÓN DIRECTA DESDE CONSOLA          \n");
+        printf("════════════════════════════════════════════════\n");
+        printf(" Archivo:   %-35s \n", nombre_archivo);
+        printf(" Prioridad: %-35d \n", prioridad_inicial);
+        printf("════════════════════════════════════════════════\n");
+        printf("\n");
+        
+        // ✅ USAR LA FUNCIÓN DE BÚSQUEDA UNIFICADA
+        char* ruta_encontrada = buscar_archivo_query(nombre_archivo);
+        
+        if (ruta_encontrada == NULL) {
+            log_error(logger, "No se pudo encontrar el archivo de query");
+            fprintf(stderr, "\nError: No se puede continuar sin archivo de query\n");
+            fprintf(stderr, "Cambiando a modo interactivo...\n\n");
+            goto modo_interactivo;
+        }
+        
+        printf("Enviando query inicial: %s (prioridad: %d)\n\n", 
+               ruta_encontrada, prioridad_inicial);
+        
+        enviar_nueva_query(ruta_encontrada, prioridad_inicial);
+        free(ruta_encontrada);
+        
+        // Continuar en modo interactivo después de enviar la query inicial
+        printf("\nQuery inicial enviada. Cambiando a modo interactivo.\n");
+        printf("Escriba 'QUERY <archivo> <prioridad>' para enviar más queries.\n");
+        printf("Escriba 'exit' para salir.\n\n");
+    } else {
+        modo_interactivo:
+        printf("Modo interactivo. Escriba 'QUERY <archivo> <prioridad>' para enviar queries.\n");
+        printf("Ejemplo: QUERY AGING_1 2\n");
+        printf("Escriba 'exit' para salir.\n\n");
+    }
+    
+    // Bucle principal de comandos
+    char comando[1024];
+    while (sistema_activo) {
+        printf("query> ");
+        fflush(stdout);
+        
+        if (fgets(comando, sizeof(comando), stdin) == NULL) {
+            break;
+        }
+        
+        // Eliminar salto de línea
+        comando[strcspn(comando, "\n")] = '\0';
+        
+        if (strlen(comando) == 0) {
+            continue;
+        }
+        
+        // Procesar comandos
+        if (strcmp(comando, "exit") == 0 || strcmp(comando, "quit") == 0) {
+            printf("Saliendo...\n");
+            break;
+        }
+        else if (strncmp(comando, "QUERY ", 6) == 0) {
+            procesar_comando_query(comando + 6);
+        }
+        else if (strcmp(comando, "help") == 0) {
+            mostrar_ayuda();
+        }
+        else if (strcmp(comando, "stats") == 0) {
+            printf("\n");
+            printf("════════════════════════════════════════════════\n");
+            printf("              ESTADÍSTICAS                      \n");
+            printf("════════════════════════════════════════════════\n");
+            printf(" Queries enviadas al Master: %-17d \n", contador_queries);
+            printf(" Conexión activa: %-27s \n", 
+                query_info_global->socket_master > 0 ? "SÍ" : "NO");
+            printf("════════════════════════════════════════════════\n");
+            printf("\n");
+        }
+        else {
+            printf("Comando no reconocido: '%s'\n", comando);
+            printf("Escriba 'help' para ver los comandos disponibles.\n");
+        }
+    }
+    
+    // Finalizar sistema
+    sistema_activo = false;
+    pthread_join(hilo_escucha, NULL);
+    liberar_recursos(query_info_global, config_global);
+    
+    log_info(logger, "=== Query Control finalizado ===");
+    log_destroy(logger);
+    
+    return EXIT_SUCCESS;
 }
 
 void* escuchar_respuestas_master(void* args) {
@@ -205,74 +458,6 @@ void* escuchar_respuestas_master(void* args) {
     return NULL;
 }
 
-void procesar_comando_query(char* comando) {
-    // Dividir el comando en archivo y prioridad
-    char* token = strtok(comando, " ");
-    if (token == NULL) {
-        printf("Error: Formato incorrecto. Use: QUERY <archivo> <prioridad>\n");
-        return;
-    }
-    
-    char* archivo = token;
-    token = strtok(NULL, " ");
-    
-    if (token == NULL) {
-        printf("Error: Falta la prioridad. Use: QUERY <archivo> <prioridad>\n");
-        return;
-    }
-    
-    int prioridad = atoi(token);
-    
-    if (prioridad < 0) {
-        printf("Error: La prioridad debe ser un número positivo\n");
-        return;
-    }
-    
-    // Construir rutas dinámicamente usando el nombre del archivo proporcionado
-    char ruta_1[512], ruta_2[512], ruta_3[512], ruta_4[512], ruta_5[512];
-    
-    snprintf(ruta_1, sizeof(ruta_1), "../utils/pruebas/%s", archivo);
-    snprintf(ruta_2, sizeof(ruta_2), "../../utils/pruebas/%s", archivo);
-    snprintf(ruta_3, sizeof(ruta_3), "../../../utils/pruebas/%s", archivo);
-    snprintf(ruta_4, sizeof(ruta_4), "utils/pruebas/%s", archivo);
-    snprintf(ruta_5, sizeof(ruta_5), "../%s", archivo);
-    
-    char* ubicaciones[] = {
-        archivo,                // Ruta original (puede ser ruta completa)
-        ruta_1,                 // Desde bin/ hacia utils/pruebas/
-        ruta_2,                 // Desde query_control/ hacia utils/pruebas/
-        ruta_3,                 // Desde tp-2025-2c-azotadores/
-        ruta_4,                 // Ruta relativa desde raíz
-        ruta_5,                 // Un nivel arriba desde bin/
-        NULL
-    };
-    
-    FILE* archivo_encontrado = NULL;
-    char* ruta_final = NULL;
-    
-    for (int i = 0; ubicaciones[i] != NULL; i++) {
-        archivo_encontrado = fopen(ubicaciones[i], "r");
-        if (archivo_encontrado != NULL) {
-            ruta_final = ubicaciones[i];
-            printf("Archivo encontrado en: %s\n", ruta_final);
-            fclose(archivo_encontrado);
-            break;
-        }
-    }
-    
-    if (ruta_final == NULL) {
-        printf("Error: No se puede abrir el archivo '%s'\n", archivo);
-        printf("Se buscó en las siguientes ubicaciones:\n");
-        for (int i = 0; ubicaciones[i] != NULL; i++) {
-            printf("  - %s\n", ubicaciones[i]);
-        }
-        return;
-    }
-    
-    // Enviar la query con la ruta encontrada
-    enviar_nueva_query(ruta_final, prioridad);
-}
-
 void mostrar_ayuda(void) {
     printf("\n");
     printf("════════════════════════════════════════════════\n");
@@ -292,139 +477,6 @@ void mostrar_ayuda(void) {
     printf("   Sale del programa                            \n");
     printf("════════════════════════════════════════════════\n");
     printf("\n");
-}
-
-int main(int argc, char* argv[]) {
-    saludar("query_control");
-    
-    // Validar argumentos mínimos
-    if (argc < 2) {
-        fprintf(stderr, "Uso: %s [archivo_config] [archivo_query] [prioridad]\n", argv[0]);
-        fprintf(stderr, "Uso interactivo: %s [archivo_config]\n", argv[0]);
-        fprintf(stderr, "Ejemplo: ./bin/query query.config query_ejemplo 5\n");
-        fprintf(stderr, "Ejemplo interactivo: ./bin/query ../query.config\n");
-        return EXIT_FAILURE;
-    }
-    
-    // Mostrar directorio actual para debug
-    char cwd[1024];
-    if (getcwd(cwd, sizeof(cwd)) != NULL) {
-        printf("Directorio actual: %s\n", cwd);
-    }
-
-    // Cargar configuración
-    config_global = cargar_configuracion(argv[1]);
-    if (config_global == NULL) {
-        fprintf(stderr, "Error al cargar la configuración\n");
-        return EXIT_FAILURE;
-    }
-    
-    // Inicializar logger
-    logger = log_create("query.log", "Query_Control", true, 
-                        log_level_from_string(config_global->log_level));
-    
-    if (logger == NULL) {
-        fprintf(stderr, "Error al crear el logger\n");
-        destruir_config_query(config_global);
-        return EXIT_FAILURE;
-    }
-    
-    log_info(logger, "=== Iniciando Query Control ===");
-    
-    // Crear estructura de información de query
-    query_info_global = malloc(sizeof(t_query_info));
-    query_info_global->socket_master = -1;
-    
-    // Conectar con Master
-    conectar_con_master(query_info_global, config_global);
-    
-    if (query_info_global->socket_master == -1) {
-        log_error(logger, "No se pudo establecer conexión con Master");
-        liberar_recursos(query_info_global, config_global);
-        return EXIT_FAILURE;
-    }
-
-    log_info(logger, "Conexión con Master establecida correctamente");
-    
-    // Iniciar hilo para escuchar respuestas del Master
-    pthread_create(&hilo_escucha, NULL, escuchar_respuestas_master, query_info_global);
-    
-    // Si se proporcionaron query y prioridad como argumentos, enviar query inicial
-    if (argc >= 4) {
-        char* archivo_inicial = argv[2];
-        int prioridad_inicial = atoi(argv[3]);
-        
-        log_info(logger, "Archivo de Query: %s", archivo_inicial);
-        log_info(logger, "Prioridad: %d", prioridad_inicial);
-        
-        printf("Enviando query inicial: %s (prioridad: %d)\n\n", 
-               archivo_inicial, prioridad_inicial);
-        
-        enviar_nueva_query(archivo_inicial, prioridad_inicial);
-    } else {
-        printf("Modo interactivo. Escriba 'QUERY <archivo> <prioridad>' para enviar queries.\n");
-        printf("Ejemplo: QUERY query_ejemplo.txt 2\n");
-        printf("Escriba 'exit' para salir.\n\n");
-    }
-    
-    // Bucle principal de comandos mejorado
-    char comando[1024];
-    while (sistema_activo) {
-        printf("query> ");
-        fflush(stdout);
-        
-        if (fgets(comando, sizeof(comando), stdin) == NULL) {
-            break;
-        }
-        
-        // Eliminar salto de línea
-        comando[strcspn(comando, "\n")] = '\0';
-        
-        if (strlen(comando) == 0) {
-            continue;
-        }
-        
-        // Procesar comandos
-        if (strcmp(comando, "exit") == 0 || strcmp(comando, "quit") == 0) {
-            printf("Saliendo...\n");
-            break;
-        }
-        else if (strncmp(comando, "QUERY ", 6) == 0) {
-            // Formato: QUERY archivo prioridad
-            procesar_comando_query(comando + 6); // Saltar "QUERY "
-        }
-        else if (strcmp(comando, "help") == 0) {
-            mostrar_ayuda();
-        }else if (strcmp(comando, "stats") == 0) {
-            printf("\n");
-            printf("════════════════════════════════════════════════\n");
-            printf("              ESTADÍSTICAS                      \n");
-            printf("════════════════════════════════════════════════\n");
-            printf(" Queries enviadas al Master: %-17d \n", contador_queries);
-            printf(" Conexión activa: %-27s \n", 
-                query_info_global->socket_master > 0 ? "SÍ" : "NO");
-            printf("════════════════════════════════════════════════\n");
-            printf("\n");
-        }
-        else {
-            printf("Comando no reconocido: '%s'\n", comando);
-            printf("Escriba 'help' para ver los comandos disponibles.\n");
-        }
-    }
-    
-    // Finalizar sistema
-    sistema_activo = false;
-    
-    // Esperar que termine el hilo de escucha
-    pthread_join(hilo_escucha, NULL);
-    
-    // Liberar recursos
-    liberar_recursos(query_info_global, config_global);
-    
-    log_info(logger, "=== Query Control finalizado ===");
-    log_destroy(logger);
-    
-    return EXIT_SUCCESS;
 }
 
 t_config_query* cargar_configuracion(char* path_config) {
@@ -548,7 +600,6 @@ void realizar_handshake_con_master(int socket_master) {
         exit(EXIT_FAILURE);
     }
 }
-
 
 void conectar_con_master(t_query_info* query_info, t_config_query* config) {
     log_info(logger, "Intentando conectar con Master en %s:%d", 
